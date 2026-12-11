@@ -262,7 +262,7 @@ void GGPKFile::WriteFileContent(GGPKTreeNode* node, const uint8_t* data, int32_t
 }
 
 void GGPKFile::ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32_t size,
-                                   GGPKTreeNode* parentDir) {
+                                   GGPKTreeNode* parentDir, RecordHashMode hashMode) {
     if (!node || node->isDirectory)
         throw std::runtime_error("Cannot write to a non-file node");
     ThrowIfReadOnly("GGPK write");
@@ -274,9 +274,11 @@ void GGPKFile::ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32
         m_stream.seekp(static_cast<std::streamoff>(node->dataOffset));
         m_stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
 
-        // Compute and write SHA-256 hash for the file record
-        ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
-        WriteNodeHash(node);
+        // Smoother keeps the stored baseline digest; ordinary edits hash the payload.
+        if (hashMode == RecordHashMode::Recompute) {
+            ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
+            WriteNodeHash(node);
+        }
         if (node->parent) m_dirtyHashes.insert(node->parent);
 
         m_stream.flush();
@@ -302,15 +304,16 @@ void GGPKFile::ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32
     int32_t tag = RecordTag::FILE;
     int32_t nameLengthField = nameChars;
 
-    // Compute SHA-256 hash of the new content
-    ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
+    // A relocated Smoother index carries the same stored digest into its new record.
+    if (hashMode == RecordHashMode::Recompute)
+        ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
 
     m_stream.seekp(static_cast<std::streamoff>(newOffset));
     m_stream.write(reinterpret_cast<const char*>(&recordLength), sizeof(int32_t));
     m_stream.write(reinterpret_cast<const char*>(&tag), sizeof(int32_t));
     m_stream.write(reinterpret_cast<const char*>(&nameLengthField), sizeof(int32_t));
 
-    // Write computed SHA-256 hash
+    // Write the computed or preserved SHA-256 digest.
     m_stream.write(reinterpret_cast<const char*>(node->hash.data()), 32);
 
     // Write name in UTF-16LE (v3) or UTF-32 (v4)

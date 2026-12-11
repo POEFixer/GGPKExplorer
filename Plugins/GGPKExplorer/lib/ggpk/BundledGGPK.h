@@ -57,9 +57,10 @@ public:
 
     /// Save the index back into the GGPK.
     /// Must be called after modifying files through the Index.
-    /// After writing, renews the SHA-256 hash chain while preserving Root hash
-    /// (prevents the game from detecting modifications and triggering re-patching).
-    void SaveIndex() {
+    /// Root and its direct-child directory hashes stay unchanged. Smoother also
+    /// opts into PreserveStored for the index FILE digest, which keeps comparisons
+    /// with the existing baseline equal; a full payload rehash still sees the edit.
+    void SaveIndex(RecordHashMode hashMode = RecordHashMode::Recompute) {
         m_index->Save();   // throws before writing anything when read-only
 
         auto* baseBundle = m_index->GetBaseBundle();
@@ -71,11 +72,11 @@ public:
                 m_ggpk->ReplaceFileContent(m_indexNode,
                                             rawData.data(),
                                             static_cast<int32_t>(rawData.size()),
-                                            bundles2);
+                                            bundles2, hashMode);
             }
         }
 
-        // Cascade directory hashes but preserve Root hash (stealth mode)
+        // Preserve Root and its direct children (including Bundles2).
         m_ggpk->RenewHashes(/*forceRenewRoot=*/false);
     }
 

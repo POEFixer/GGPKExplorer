@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.6
+
+- Built with the current plugin SDK headers (desktop 398: Path of Exile 2 1.0) and the current copy of the archive library. Nothing changes in what the plugin does.
+
 ## 1.0.5
 
 - Built with the current plugin SDK headers (desktop 396: the Well of Souls offers; desktop 395: merchant tab listings and item granted skills). Nothing changes in what the plugin does.

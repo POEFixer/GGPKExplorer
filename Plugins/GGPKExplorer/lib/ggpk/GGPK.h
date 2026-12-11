@@ -20,6 +20,11 @@ namespace RecordTag {
     constexpr int32_t FREE = 0x45455246; // "FREE"
 }
 
+/// How a replacement updates the FILE record's stored digest.
+/// PreserveStored retains the existing baseline for patchers that compare record
+/// digests; it does not make the modified payload match that digest on a rehash.
+enum class RecordHashMode { Recompute, PreserveStored };
+
 /// A directory entry in a GGPK DirectoryRecord. Sorted by nameHash.
 struct GGPKEntry {
     uint32_t nameHash;
@@ -125,9 +130,12 @@ public:
 
     /// Replace file content, relocating the record if the new data doesn't fit.
     /// Updates the node's dataOffset/dataLength and parent directory entry.
+    /// Recompute is the ordinary editing/restoration behavior. PreserveStored is
+    /// an explicit opt-in for Smoother's standalone index modifications.
     /// Note: only handles ASCII file names (safe for all Bundles2/ content).
     void ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32_t size,
-                            GGPKTreeNode* parentDir = nullptr);
+                            GGPKTreeNode* parentDir = nullptr,
+                            RecordHashMode hashMode = RecordHashMode::Recompute);
 
     /// Renew SHA-256 hashes for dirty directories.
     /// By default, Root and Root's direct children are NOT renewed,
