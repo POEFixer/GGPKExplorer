@@ -23,7 +23,8 @@ export.
 - **Extract** files or folders and **Save As** into other formats.
 
 Browsing, searching and extracting never change the game files. Saving in the DAT editor,
-importing and saving in the Text tab (an .ao included) DO write into the game content,
+importing, **Replace File**, **Replace in Files** and saving in the Text tab (an .ao
+included) DO write into the game content,
 and those writes are flushed to disk automatically: back up your game folder before you
 save an edit, and expect the game's own file check to restore modified files.
 
