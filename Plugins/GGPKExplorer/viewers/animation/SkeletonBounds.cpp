@@ -1,6 +1,6 @@
 #include "SkeletonBounds.h"
 
-#include <algorithm>
+#include <cmath>
 
 namespace GGPKExp { namespace Animation {
 
@@ -10,33 +10,15 @@ void SkeletonBounds::Include(float wx, float wy, float wz) {
     if (wz < minZ) minZ = wz; if (wz > maxZ) maxZ = wz;
 }
 
-float SkeletonBounds::MaxExtent() const {
-    if (!Valid()) return 0.0f;
-    const float ex = maxX - minX;
-    const float ey = maxY - minY;
-    const float ez = maxZ - minZ;
-    return std::max(ex, std::max(ey, ez));
-}
-
-SkeletonBounds ComputeAnimatedBounds(const Parsers::ResolvedSkeleton& sk,
-                                      const SkeletonBounds& staticLocal) {
+SkeletonBounds ComputeBoneBounds(const Parsers::ResolvedSkeleton& sk) {
+    constexpr float kMaxCoord = 1e6f;
     SkeletonBounds b;
-    if (sk.bones.empty()) return b;
-
     for (const auto& bone : sk.bones) {
-        // worldTransform is row-major; translation at [12],[13],[14]
-        // (same convention used by MeshViewer's existing follow code).
+        // The comparisons are false for NaN.
         const auto& m = bone.worldTransform;
-        b.Include(m[12], m[13], m[14]);
+        if (std::fabs(m[12]) < kMaxCoord && std::fabs(m[13]) < kMaxCoord && std::fabs(m[14]) < kMaxCoord)
+            b.Include(m[12], m[13], m[14]);
     }
-    if (!b.Valid()) return b;
-
-    // Inflate by staticLocal extent so target sits near geometry center, not
-    // at the joints themselves. For most rigs this is a small fraction of
-    // bbox extent (~10-30%).
-    const float pad = staticLocal.MaxExtent() * 0.5f;
-    b.minX -= pad; b.minY -= pad; b.minZ -= pad;
-    b.maxX += pad; b.maxY += pad; b.maxZ += pad;
     return b;
 }
 

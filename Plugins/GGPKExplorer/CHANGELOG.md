@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.0.7
+
+- The 3D model view works with Path of Exile 2 1.0 again, with the models' textures.
+- Animations play at the game's speed, whole and complete.
+- Saving a table twice no longer undoes the first save. A save the game files refuse says why and keeps your edits.
+- Unsaved changes are never dropped without a question, in texts and tables.
+- An exported table imports back unchanged. Wrong values are refused instead of being written as other numbers.
+- Replace in Files changes only what it shows, never runs twice and can be cancelled.
+- Opening and closing the archive, searches and file dialogs no longer stop the overlay.
+- Fixed several crashes: a click on a search result while a picture or the skill tree is open, dragging the position of a sound, and damaged model files.
+- Pictures: cube maps show their faces, and the mouse wheel only zooms. Skill tree: the search starts at the first match, and moving the view keeps the selected node.
+- Bookmarks and settings survive a damaged or locked settings file.
+- The windows fit their texts in every language and font size.
+
 ## 1.0.6
 
 - Built with the current plugin SDK headers (desktop 398: Path of Exile 2 1.0) and the current copy of the archive library. Nothing changes in what the plugin does.

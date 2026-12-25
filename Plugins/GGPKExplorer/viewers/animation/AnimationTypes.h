@@ -6,48 +6,34 @@
 
 namespace GGPKExp { namespace Animation {
 
-// Keyframe entries — strides match wire-format A / B / C arrays.
-// See BONES.md §5.3 + §5.7. Channel mapping discovered by dumping the
-// keyframes of witch attack1_2hsword (with the AnimDump dev tool, since
-// removed): A holds scale, B holds full-quaternion rotation curves
-// (xyzw), C holds translation. D/E/F are unused for character animations
-// in observed POE2 builds.
-struct KeyT  { float time; float value[3]; };    // C  (16 B) — translation
-struct KeyR  { float time; float value[4]; };    // B  (20 B) — rotation (full xyzw quat)
-struct KeyS  { float time; float value[3]; };    // A  (16 B) — scale
+// Keyframes as arrays C, B and A of the file hold them, except `time`: seconds here, frames there
+// (KeyframeDecoder divides by the clip's fps).
+struct KeyT  { float time; float value[3]; };    // C: translation
+struct KeyR  { float time; float value[4]; };    // B: rotation, quaternion xyzw
+struct KeyS  { float time; float value[3]; };    // A: scale
 
-// One bone's animation curves. boneIndex is the `callbackArg` from the
-// per-bone keyframe header — direct index into the rig's animation-bone
-// table (see BONES.md §5.3 "callbackArg mapping"). For attachment rigs,
-// values >= skel.bones.size() are virtual bones; consumer should skip
-// those tracks with a warning.
+// One bone's animation curves: a channel with one key is constant, one without keys is the
+// identity.
 struct BoneTrack {
-    uint16_t boneIndex = 0xFFFF;
-    std::vector<KeyT>  translation;              // array C
-    std::vector<KeyR>  rotation;                 // array B (full xyzw quaternions)
-    std::vector<KeyS>  scale;                    // array A
-
-    // flagsByte from per-bone header. Currently informational only —
-    // sampling decision is per-channel based on keyframe count, not flags.
-    bool  hasStaticPose = false;
-    float staticT[3] = {0.0f, 0.0f, 0.0f};
-    float staticR[4] = {0.0f, 0.0f, 0.0f, 1.0f};
-    float staticS[3] = {1.0f, 1.0f, 1.0f};
+    uint16_t boneIndex = 0xFFFF;                 // index into the skeleton's bones
+    std::vector<KeyT>  translation;
+    std::vector<KeyR>  rotation;
+    std::vector<KeyS>  scale;
 };
 
-// One parsed animation clip (corresponds to one AstAnimation header record).
+// One decoded clip.
 struct AnimationClip {
-    std::string name;                            // primary name
-    std::string name2;                           // reference base anim, "" if none
-    char        playbackType = 'n';              // 'l' / 'n' / 'o'
+    std::string name;
+    std::string baseName;                        // the clip a delta clip is played over, "" if none
+    bool        isDelta      = false;            // the keys are differences from baseName's pose
+    char        playbackType = 'n';              // 'l' = loop, 'n' = none, 'o' = once
     uint8_t     fps          = 30;
-    uint8_t     compressed   = 0;
-    float       duration     = 0.0f;             // max keyTime across tracks
-    std::vector<BoneTrack> tracks;
-    std::vector<std::string> warnings;           // per-clip non-fatal issues
+    float       duration     = 0.0f;             // seconds: the last key's time
+    std::vector<BoneTrack> tracks;               // one per bone, in bone order
+    std::vector<std::string> warnings;           // what the decoder stopped at or did not expect
 };
 
-// Sampled pose at one time instant (row-major 4x4, T * R * S).
+// A bone's local transform at one time, row-major with row vectors: S * R * T.
 struct BonePose {
     float local[16];
 };

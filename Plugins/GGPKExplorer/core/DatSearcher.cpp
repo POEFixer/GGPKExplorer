@@ -1,26 +1,18 @@
-// Plugins/GGPKExplorer/core/DatSearcher.cpp
-// Byte-level DAT search, replace and reference finding: no archive access (the scan over the
-// archive, FindReferencesToRow, is DatReferenceScan.cpp), so tests/run_tests.bat builds this
-// file with DatParser and DatSchema alone.
+// No archive access here (FindReferencesToRow, the scan over the archive, is DatReferenceScan.cpp):
+// tests/run_tests.bat builds this file with DatParser, DatSchema and SearchQuery alone.
 #include "DatSearcher.h"
-#include <regex>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
-#include <iterator>
+#include <stdexcept>
 #include <variant>
 
 namespace GGPKExp {
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 namespace {
 
-// Lowercase a copy and strip a trailing ".datc64" / ".dat64" / ".dat" suffix.
-// Used to compare schema refTable strings (e.g. "Stats") against file-derived
-// table names (e.g. "stats" extracted from "stats.datc64").
+// Lower case, without a ".datc64" / ".dat64" / ".dat" suffix: makes the schema's refTable ("Stats")
+// comparable with a name taken from a file ("stats.datc64").
 std::string NormalizeTableName(const std::string& s) {
     std::string out;
     out.reserve(s.size());
@@ -38,8 +30,7 @@ std::string NormalizeTableName(const std::string& s) {
     return out;
 }
 
-// Pull the first non-empty string column from `row` for a friendly preview.
-// Falls back to "" if no string column carries a non-empty value.
+// The first scalar text of the row that is neither empty nor null, "" when there is none.
 std::string BuildRowPreview(const DatFile& dat,
                             uint32_t rowIdx,
                             const std::vector<ColumnDef>& columns) {
@@ -61,9 +52,7 @@ std::string BuildRowPreview(const DatFile& dat,
 bool ForeignRowEquals(const CellValue& v, uint32_t targetRow) {
     if (std::holds_alternative<int64_t>(v)) {
         int64_t raw = std::get<int64_t>(v);
-        // DecodeCell returns std::monostate for the NULL marker, so a real
-        // value reaching here is the actual primary row index.
-        if (raw < 0) return false;
+        if (raw < 0) return false;   // misread bytes: a null key decodes to std::monostate
         return static_cast<uint64_t>(raw) == static_cast<uint64_t>(targetRow);
     }
     return false;
@@ -86,16 +75,19 @@ bool FlagReferenceColumns(const SchemaTable& table, const std::string& normTarge
     return anyMatch;
 }
 
-} // namespace
-
-std::string DatSearcher::ExtractTableName(const std::string& path) {
-    auto slash = path.rfind('/');
-    std::string filename = (slash != std::string::npos) ? path.substr(slash + 1) : path;
-    auto dot = filename.rfind('.');
-    if (dot != std::string::npos)
-        filename = filename.substr(0, dot);
-    return filename;
+// Calls onCell(row, column index, offset within the row) for every cell of a text column (arrays
+// too), row by row.
+template <typename OnCell>
+void ForEachTextCell(const DatFile& dat, const SchemaTable& table, OnCell&& onCell) {
+    const std::vector<uint32_t> offsets = ColumnOffsets(table.columns);
+    std::vector<int> texts;
+    for (size_t c = 0; c < table.columns.size(); ++c)
+        if (table.columns[c].type == ColumnType::String) texts.push_back(static_cast<int>(c));
+    for (uint32_t row = 0; row < dat.rowCount; ++row)
+        for (int c : texts) onCell(row, c, offsets[static_cast<size_t>(c)]);
 }
+
+} // namespace
 
 const SchemaTable* DatSearcher::SearchableTable(const std::string& path, const DatSchema* schema) {
     const SchemaTable* table = schema ? schema->FindTable(ExtractTableName(path)) : nullptr;
@@ -105,145 +97,72 @@ const SchemaTable* DatSearcher::SearchableTable(const std::string& path, const D
     return nullptr;
 }
 
-const SchemaTable* DatSearcher::ReferencingTable(const std::string& path, const DatSchema* schema,
-                                                 const std::string& targetTable) {
-    const SchemaTable* table = schema ? schema->FindTable(ExtractTableName(path)) : nullptr;
-    if (!table) return nullptr;
+std::vector<std::string> DatSearcher::ReferencingTables(const DatSchema& schema, const std::string& targetTable) {
+    std::vector<std::string> names;
     const std::string normTarget = NormalizeTableName(targetTable);
-    if (normTarget.empty()) return nullptr;
-    return FlagReferenceColumns(*table, normTarget, nullptr) ? table : nullptr;
+    if (normTarget.empty()) return names;
+    for (const auto& [name, table] : schema.Tables())
+        if (FlagReferenceColumns(table, normTarget, nullptr)) names.push_back(name);
+    std::sort(names.begin(), names.end());
+    return names;
 }
-
-std::string DatSearcher::ApplyReplace(const std::string& value, const SearchQuery& q) const {
-    const std::string& query = q.Query();
-    const std::string& replacement = q.Replacement();
-
-    if (q.IsRegex()) {
-        try {
-            return std::regex_replace(value, q.Regex(), replacement);
-        } catch (...) {
-            return value;
-        }
-    }
-
-    // Normal/Extended: case-sensitive or case-insensitive find & replace all
-    const std::string& result = value;
-    std::string lowered;
-    if (!q.MatchCase()) lowered = SearchToLower(result);
-    const std::string& haystackLower = q.MatchCase() ? result : lowered;
-    const std::string& needleLower = q.Needle();
-
-    std::string output;
-    size_t pos = 0;
-    while (pos < result.size()) {
-        size_t found = haystackLower.find(needleLower, pos);
-        if (found == std::string::npos) {
-            output += result.substr(pos);
-            break;
-        }
-
-        if (q.WholeWord() && !IsWholeWordAt(haystackLower, found, needleLower.size())) {
-            output += result[pos];
-            pos++;
-            continue;
-        }
-
-        output += result.substr(pos, found - pos);
-        output += replacement;
-        pos = found + query.size();
-    }
-    return output;
-}
-
-// ---------------------------------------------------------------------------
-// SearchInDat
-// ---------------------------------------------------------------------------
 
 std::vector<DatMatch> DatSearcher::SearchInDat(const std::string& path,
                                                 const std::vector<uint8_t>& fileData,
                                                 const SearchOptions& opts,
                                                 DatSchema* schema) {
-    return SearchInDat(path, fileData, SearchQuery(opts), schema);
+    int total = 0;
+    return SearchInDat(path, fileData, SearchQuery(opts), schema, total);
 }
 
 std::vector<DatMatch> DatSearcher::SearchInDat(const std::string& path,
                                                 const std::vector<uint8_t>& fileData,
                                                 const SearchQuery& query,
-                                                DatSchema* schema) {
+                                                DatSchema* schema,
+                                                int& total) {
+    total = 0;
     // The schema first: a table it does not know is never parsed.
-    std::string tableName = ExtractTableName(path);
-    const SchemaTable* table = schema ? schema->FindTable(tableName) : nullptr;
-    if (!table) return {};  // Need schema to know which columns are strings
-    if (!query.Valid()) return {};
-
+    const SchemaTable* table = SearchableTable(path, schema);
+    if (!table || !query.Valid()) return {};
     DatFile dat = Parse(fileData);
     if (!dat.valid) return {};
-    return SearchParsed(path, dat, *table, query);
-}
 
-std::vector<DatMatch> DatSearcher::SearchParsed(const std::string& path, const DatFile& dat,
-                                                const SchemaTable& table, const SearchQuery& query) const {
     std::vector<DatMatch> matches;
-    for (uint32_t rowIdx = 0; rowIdx < dat.rowCount; ++rowIdx) {
-        uint32_t columnOffset = 0;
-        for (const auto& col : table.columns) {
-            if (col.type == ColumnType::String) {
-                CellValue cell = DecodeCell(dat, rowIdx, columnOffset, col);
+    ForEachTextCell(dat, *table, [&](uint32_t row, int c, uint32_t offset) {
+        const ColumnDef& col = table->columns[static_cast<size_t>(c)];
+        const CellValue cell = DecodeCell(dat, row, offset, col);
 
-                if (!col.isArray) {
-                    // Scalar string column — existing logic.
-                    if (std::holds_alternative<std::string>(cell)) {
-                        const std::string& val = std::get<std::string>(cell);
-                        if (query.Matches(val)) {
-                            DatMatch m;
-                            m.fullPath = path;
-                            m.row = static_cast<int>(rowIdx);
-                            m.columnName = col.name;
-                            m.cellValue = val;
-                            std::string haystack = query.MatchCase() ? val : SearchToLower(val);
-                            size_t pos = haystack.find(query.Needle());
-                            m.matchStart = (pos != std::string::npos) ? static_cast<int>(pos) : 0;
-                            m.matchLength = static_cast<int>(query.Query().size());
-                            matches.push_back(std::move(m));
-                        }
-                    }
-                } else {
-                    // array<string>: check each element; if any matches, emit one match
-                    // keyed on the whole array (represented as joined string for display).
-                    if (std::holds_alternative<CellArray>(cell)) {
-                        const auto& arr = std::get<CellArray>(cell).items;
-                        bool anyMatch = false;
-                        std::string joined;
-                        for (size_t i = 0; i < arr.size(); ++i) {
-                            if (i) joined += ", ";
-                            if (std::holds_alternative<std::string>(arr[i])) {
-                                const auto& s = std::get<std::string>(arr[i]);
-                                joined += s;
-                                if (!anyMatch && query.Matches(s)) anyMatch = true;
-                            }
-                        }
-                        if (anyMatch) {
-                            DatMatch m;
-                            m.fullPath = path;
-                            m.row = static_cast<int>(rowIdx);
-                            m.columnName = col.name;
-                            m.cellValue = joined;
-                            m.matchStart = 0;
-                            m.matchLength = 0;
-                            matches.push_back(std::move(m));
-                        }
-                    }
-                }
+        // One match per cell, an array shown as its joined texts.
+        std::string joined;
+        const std::string* shown = std::get_if<std::string>(&cell);
+        if (shown) {
+            if (!query.Matches(*shown)) return;
+        } else if (const CellArray* array = std::get_if<CellArray>(&cell)) {
+            bool any = false;
+            for (const CellValue& item : array->items) {
+                const std::string& text = std::get<std::string>(item);
+                any = any || query.Matches(text);
+                if (&item != &array->items.front()) joined += ", ";
+                joined += text;
             }
-            columnOffset += static_cast<uint32_t>(GetColumnByteSize(col));
+            if (!any) return;
+            shown = &joined;
+        } else {
+            return;
         }
-    }
+
+        ++total;
+        if (matches.size() >= kMaxMatchesPerFile) return;
+        size_t at = 0, length = 0;
+        if (shown->size() > kMaxExcerptChars) {
+            try {
+                query.ForEachHit(*shown, [&](size_t start, size_t n) { at = start; length = n; return false; });
+            } catch (const std::regex_error&) { /* shown from its start */ }
+        }
+        matches.push_back({ static_cast<int>(row), c, ColumnLabel(col), ExcerptAround(*shown, at, length) });
+    });
     return matches;
 }
-
-// ---------------------------------------------------------------------------
-// BuildPreview
-// ---------------------------------------------------------------------------
 
 ReplacementPreview DatSearcher::BuildPreview(const std::string& path,
                                               const std::vector<uint8_t>& fileData,
@@ -258,76 +177,65 @@ ReplacementPreview DatSearcher::BuildPreview(const std::string& path,
                                               DatSchema* schema) {
     ReplacementPreview preview;
     preview.fullPath = path;
-    preview.isDatc64 = true;
 
-    // The schema first; the file is parsed once (search and preview share it).
-    std::string tableName = ExtractTableName(path);
-    const SchemaTable* table = schema ? schema->FindTable(tableName) : nullptr;
-    if (!table) return preview;
-    if (!query.ReplacementValid()) return preview;
+    const SchemaTable* table = SearchableTable(path, schema);
+    if (!table || !query.ReplacementValid()) return preview;
     DatFile dat = Parse(fileData);
     if (!dat.valid) return preview;
 
-    auto matches = SearchParsed(path, dat, *table, query);
-    for (const auto& m : matches) {
-        bool isArrayCol = false;
-        for (const auto& c : table->columns) {
-            if (c.name == m.columnName && c.isArray && c.type == ColumnType::String) {
-                isArrayCol = true; break;
-            }
-        }
-        if (isArrayCol) continue;
-
-        ReplacementPreview::Entry e;
-        e.line = m.row;
-        e.column = m.columnName;
-        e.before = m.cellValue;
-        e.after = ApplyReplace(m.cellValue, query);
-        if (e.before != e.after)
-            preview.entries.push_back(std::move(e));
-    }
+    ForEachTextCell(dat, *table, [&](uint32_t row, int c, uint32_t offset) {
+        const ColumnDef& col = table->columns[static_cast<size_t>(c)];
+        if (col.isArray) return;
+        const CellValue cell = DecodeCell(dat, row, offset, col);
+        const std::string* text = std::get_if<std::string>(&cell);
+        if (!text) return;
+        int count = 0;
+        std::string after = query.Replace(*text, count);
+        if (count > 0 && after != *text)
+            preview.entries.push_back({ static_cast<int>(row), c, ColumnLabel(col), *text, std::move(after) });
+    });
+    if (!preview.entries.empty() && ColumnOffsets(table->columns).back() != dat.rowLength)
+        throw std::runtime_error("the table definition does not match this file, so nothing can be written to it");
     return preview;
 }
-
-// ---------------------------------------------------------------------------
-// ApplyReplacements
-// ---------------------------------------------------------------------------
 
 std::vector<uint8_t> DatSearcher::ApplyReplacements(const std::vector<uint8_t>& fileData,
                                                       const ReplacementPreview& preview,
                                                       DatSchema* schema,
-                                                      const std::string& tableName) {
-    DatFile dat = Parse(fileData);
-    if (!dat.valid) return fileData;
-
+                                                      const std::string& tableName,
+                                                      int* applied,
+                                                      std::string* why) {
+    if (applied) *applied = 0;
+    auto unchanged = [&](std::string reason) {
+        if (why) *why = std::move(reason);
+        return fileData;
+    };
+    const DatFile dat = Parse(fileData);
+    if (!dat.valid) return unchanged(dat.error);
     const SchemaTable* table = schema ? schema->FindTable(tableName) : nullptr;
-    if (!table) return fileData;
+    if (!table) return unchanged("no schema for " + tableName);
+    const std::vector<uint32_t> offsets = ColumnOffsets(table->columns);
+    if (offsets.back() != dat.rowLength) return unchanged("the table definition does not match this file");
 
     std::vector<DatEdit> edits;
     edits.reserve(preview.entries.size());
     for (const auto& entry : preview.entries) {
         if (entry.line < 0 || static_cast<uint32_t>(entry.line) >= dat.rowCount) continue;
-        size_t colIdx = SIZE_MAX;
-        for (size_t c = 0; c < table->columns.size(); ++c) {
-            if (table->columns[c].name == entry.column) { colIdx = c; break; }
-        }
-        if (colIdx == SIZE_MAX) continue;
-
-        DatEdit e;
-        e.rowIndex = static_cast<uint32_t>(entry.line);
-        e.columnIndex = static_cast<uint32_t>(colIdx);
-        e.newValue = entry.after;
-        edits.push_back(std::move(e));
+        if (entry.columnIndex < 0 || static_cast<size_t>(entry.columnIndex) >= table->columns.size()) continue;
+        const uint32_t row = static_cast<uint32_t>(entry.line);
+        const uint32_t c = static_cast<uint32_t>(entry.columnIndex);
+        const ColumnDef& col = table->columns[c];
+        if (col.type != ColumnType::String || col.isArray) continue;
+        const CellValue now = DecodeCell(dat, row, offsets[c], col);
+        const std::string* text = std::get_if<std::string>(&now);
+        if (!text || *text != entry.before) continue;
+        edits.push_back({ row, c, entry.after });
     }
+    if (edits.empty()) return unchanged("the table no longer holds the texts the preview showed");
 
-    auto result = ApplyEdits(dat, table->columns, edits);
-    if (result.empty()) return fileData;  // Mismatch/error — keep original
-    return result;
+    if (applied) *applied = static_cast<int>(edits.size());
+    return ApplyEdits(dat, table->columns, edits);
 }
-
-// ---------------------------------------------------------------------------
-// FindReferencesInDat
-// ---------------------------------------------------------------------------
 
 std::vector<RowReference> DatSearcher::FindReferencesInDat(const std::string& path,
                                                             const std::vector<uint8_t>& fileData,
@@ -345,54 +253,27 @@ std::vector<RowReference> DatSearcher::FindReferencesInDat(const std::string& pa
     const std::string normTarget = NormalizeTableName(targetTable);
     if (normTarget.empty()) return hits;
 
-    // Pre-flag columns whose refTable matches the target; cheap once per file.
     std::vector<bool> colMatches;
     if (!FlagReferenceColumns(*table, normTarget, &colMatches)) return hits;
 
     DatFile dat = Parse(fileData);
     if (!dat.valid) return hits;
 
+    // A row that refers to the target in two columns is listed twice, once per column.
+    const std::vector<uint32_t> offsets = ColumnOffsets(table->columns);
     for (uint32_t rowIdx = 0; rowIdx < dat.rowCount; ++rowIdx) {
-        uint32_t colOff = 0;
-        bool rowHit = false;
-        std::string firstHitColumn;
         for (size_t i = 0; i < table->columns.size(); ++i) {
+            if (!colMatches[i]) continue;
             const auto& col = table->columns[i];
-            if (colMatches[i]) {
-                CellValue cell = DecodeCell(dat, rowIdx, colOff, col);
-                if (!col.isArray) {
-                    if (ForeignRowEquals(cell, targetRow)) {
-                        rowHit = true;
-                        firstHitColumn = col.name;
-                    }
-                } else if (std::holds_alternative<CellArray>(cell)) {
-                    const auto& items = std::get<CellArray>(cell).items;
-                    for (const auto& el : items) {
-                        if (ForeignRowEquals(el, targetRow)) {
-                            rowHit = true;
-                            firstHitColumn = col.name;
-                            break;
-                        }
-                    }
-                }
-            }
-            colOff += static_cast<uint32_t>(GetColumnByteSize(col));
-            if (rowHit) {
-                // Emit one RowReference per (row, column) hit. A row that
-                // references the target via two different columns is reported
-                // twice — that mirrors how the user thinks about the data.
-                RowReference ref;
-                ref.table = tableName;
-                ref.column = firstHitColumn;
-                ref.row = rowIdx;
-                ref.preview = BuildRowPreview(dat, rowIdx, table->columns);
-                hits.push_back(std::move(ref));
-                rowHit = false;
-                firstHitColumn.clear();
-            }
+            const CellValue cell = DecodeCell(dat, rowIdx, offsets[i], col);
+            bool refers = ForeignRowEquals(cell, targetRow);
+            if (const CellArray* array = std::get_if<CellArray>(&cell))
+                refers = std::any_of(array->items.begin(), array->items.end(),
+                                     [&](const CellValue& item) { return ForeignRowEquals(item, targetRow); });
+            if (refers)
+                hits.push_back({ path, tableName, ColumnLabel(col), rowIdx, BuildRowPreview(dat, rowIdx, table->columns) });
         }
     }
-
     return hits;
 }
 

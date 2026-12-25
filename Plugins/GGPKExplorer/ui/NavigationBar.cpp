@@ -1,151 +1,93 @@
 #include "NavigationBar.h"
 #include "UiText.h"
+#include <string_view>
 #include <vector>
-#include <sstream>
 
 namespace GGPKExp {
 
-// ---------------------------------------------------------------------------
-// Navigate — push a new path onto the history stack
-// ---------------------------------------------------------------------------
-
-void NavigationBar::Navigate(const std::string& path) {
-    // If we got here from an external caller (not from GoBack/GoForward),
-    // clear forward history and push the new path.
-    if (!m_navigatingFromHistory) {
-        // Erase everything after current position (forward stack)
-        if (m_historyPos + 1 < static_cast<int>(m_history.size())) {
-            m_history.erase(m_history.begin() + (m_historyPos + 1), m_history.end());
-        }
-
-        m_history.push_back(path);
-
-        // Cap history size
-        while (static_cast<int>(m_history.size()) > MAX_HISTORY) {
-            m_history.pop_front();
-        }
-
-        m_historyPos = static_cast<int>(m_history.size()) - 1;
-    }
-
-    m_currentPath = path;
+void NavigationBar::Go(const std::string* path, NavHistory::Step step) {
+    if (path && m_onNavigate) m_onNavigate(std::string(*path), step);
 }
-
-// ---------------------------------------------------------------------------
-// GoBack
-// ---------------------------------------------------------------------------
-
-void NavigationBar::GoBack() {
-    if (!CanGoBack()) return;
-
-    --m_historyPos;
-    m_navigatingFromHistory = true;
-    m_currentPath = m_history[static_cast<size_t>(m_historyPos)];
-    if (m_onNavigate) {
-        m_onNavigate(m_currentPath);
-    }
-    m_navigatingFromHistory = false;
-}
-
-// ---------------------------------------------------------------------------
-// GoForward
-// ---------------------------------------------------------------------------
-
-void NavigationBar::GoForward() {
-    if (!CanGoForward()) return;
-
-    ++m_historyPos;
-    m_navigatingFromHistory = true;
-    m_currentPath = m_history[static_cast<size_t>(m_historyPos)];
-    if (m_onNavigate) {
-        m_onNavigate(m_currentPath);
-    }
-    m_navigatingFromHistory = false;
-}
-
-// ---------------------------------------------------------------------------
-// Clear
-// ---------------------------------------------------------------------------
-
-void NavigationBar::Clear() {
-    m_currentPath.clear();
-    m_history.clear();
-    m_historyPos = -1;
-    m_navigatingFromHistory = false;
-}
-
-// ---------------------------------------------------------------------------
-// Render
-// ---------------------------------------------------------------------------
 
 void NavigationBar::Render() {
-    // Back button
-    if (!CanGoBack()) ImGui::BeginDisabled();
-    if (ImGui::SmallButton("<##NavBack")) {
-        GoBack();
-    }
-    if (!CanGoBack()) ImGui::EndDisabled();
+    const bool canBack = m_history.PeekBack() != nullptr;
+    const bool canForward = m_history.PeekForward() != nullptr;
 
+    ImGui::BeginDisabled(!canBack);
+    if (ImGui::SmallButton("<##NavBack")) GoBack();
+    ImGui::EndDisabled();
     ImGui::SameLine(0, 4);
-
-    // Forward button
-    if (!CanGoForward()) ImGui::BeginDisabled();
-    if (ImGui::SmallButton(">##NavFwd")) {
-        GoForward();
-    }
-    if (!CanGoForward()) ImGui::EndDisabled();
-
+    ImGui::BeginDisabled(!canForward);
+    if (ImGui::SmallButton(">##NavFwd")) GoForward();
+    ImGui::EndDisabled();
     ImGui::SameLine(0, 8);
 
-    // Breadcrumb trail
-    if (m_currentPath.empty()) {
+    const std::string* current = m_history.Current();
+    if (!current)
         ImGui::TextDisabled("%s", I18n::Tr("common_no_selection"));
-        return;
-    }
+    else
+        RenderBreadcrumb(*current);
+}
 
-    // Split current path by '/'
-    std::vector<std::string> segments;
-    {
-        std::istringstream stream(m_currentPath);
-        std::string segment;
-        while (std::getline(stream, segment, '/')) {
-            if (!segment.empty())
-                segments.push_back(segment);
-        }
+// Every segment but the last is a button to its folder. When the row is too narrow, middle
+// segments go into the popup of a "..." button.
+void NavigationBar::RenderBreadcrumb(const std::string& path) {
+    struct Segment {
+        std::string name;
+        size_t end;   // where its folder's path ends in `path`
+    };
+    std::vector<Segment> segments;
+    for (size_t at = 0; at < path.size();) {
+        size_t slash = path.find('/', at);
+        if (slash == std::string::npos) slash = path.size();
+        if (slash > at) segments.push_back({ path.substr(at, slash - at), slash });
+        at = slash + 1;
     }
-
     if (segments.empty()) {
         ImGui::TextDisabled("%s", I18n::Tr("nav_root"));
         return;
     }
 
-    // Render each segment as a clickable SmallButton, except the last one
-    // which is rendered as plain text.
-    std::string accumulated;
-    for (size_t i = 0; i < segments.size(); ++i) {
-        if (!accumulated.empty())
-            accumulated += '/';
-        accumulated += segments[i];
+    const float padding = ImGui::GetStyle().FramePadding.x * 2.0f;
+    std::vector<float> widths;
+    widths.reserve(segments.size());
+    for (size_t i = 0; i < segments.size(); ++i)
+        widths.push_back(ImGui::CalcTextSize(segments[i].name.c_str()).x + (i + 1 < segments.size() ? padding : 0.0f));
+    const HiddenSegments hidden = FitBreadcrumb(widths, ImGui::CalcTextSize("/").x,
+                                                ImGui::CalcTextSize("...").x + padding,
+                                                ImGui::GetContentRegionAvail().x);
 
+    size_t clicked = segments.size();
+    for (size_t i = 0; i < segments.size(); ++i) {
         if (i > 0) {
             ImGui::SameLine(0, 0);
             ImGui::TextDisabled("/");
             ImGui::SameLine(0, 0);
         }
-
-        if (i + 1 < segments.size()) {
-            // Clickable breadcrumb segment
-            char btnId[512];
-            snprintf(btnId, sizeof(btnId), "%s##bc%d", segments[i].c_str(), static_cast<int>(i));
-            if (ImGui::SmallButton(btnId)) {
-                if (m_onNavigate) {
-                    m_onNavigate(accumulated);
+        if (hidden.Any() && i == hidden.begin) {
+            if (ImGui::SmallButton("...##NavMore")) ImGui::OpenPopup("##NavHidden");
+            if (ImGui::BeginPopup("##NavHidden")) {
+                for (size_t h = hidden.begin; h < hidden.end; ++h) {
+                    ImGui::PushID(static_cast<int>(h));
+                    if (ImGui::Selectable(segments[h].name.c_str())) clicked = h;
+                    ImGui::PopID();
                 }
+                ImGui::EndPopup();
             }
-        } else {
-            // Last segment: non-clickable
-            ImGui::Text("%s", segments[i].c_str());
+            i = hidden.end - 1;
+            continue;
         }
+        if (i + 1 == segments.size()) {
+            ImGui::TextUnformatted(segments[i].name.c_str());
+            break;
+        }
+        ImGui::PushID(static_cast<int>(i));
+        if (ImGui::SmallButton(segments[i].name.c_str())) clicked = i;
+        ImGui::PopID();
+    }
+    if (clicked < segments.size()) {
+        const std::string target = path.substr(0, segments[clicked].end);
+        Go(&target, NavHistory::Step::Visit);
     }
 }
 

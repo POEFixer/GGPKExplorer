@@ -1,11 +1,11 @@
 #include "Oodle.h"
 #include <Windows.h>
 #include <algorithm>
+#include <mutex>
 
 namespace GGPK {
 
-// Static member definitions
-void* Oodle::s_dllHandle = nullptr;
+std::atomic<void*> Oodle::s_dllHandle{nullptr};
 Oodle::OodleLZ_CompressFn Oodle::s_compress = nullptr;
 Oodle::OodleLZ_DecompressFn Oodle::s_decompress = nullptr;
 Oodle::OodleLZ_GetCompressedBufferSizeNeededFn Oodle::s_getCompressedBufferSizeNeeded = nullptr;
@@ -14,8 +14,10 @@ Oodle::OodleLZDecoder_MemorySizeNeededFn Oodle::s_decoderMemorySizeNeeded = null
 thread_local Oodle::ThreadState Oodle::t_state{};
 
 void Oodle::LoadDll(const std::wstring& dllPath) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
     if (s_dllHandle)
-        return; // Already loaded
+        return;
 
     HMODULE hModule = LoadLibraryW(dllPath.c_str());
     if (!hModule)
@@ -49,7 +51,7 @@ void Oodle::Initialize(const Settings& settings) {
     if (settings.chunkSize <= 0)
         throw std::invalid_argument("ChunkSize must be positive");
 
-    // Check if we can skip re-initialization (same or compatible settings)
+    // The scratch memory of an earlier call is large enough for these settings too.
     if (t_state.initialized &&
         t_state.settings.chunkSize >= settings.chunkSize &&
         (!settings.enableCompressing ||
@@ -60,7 +62,6 @@ void Oodle::Initialize(const Settings& settings) {
         return;
     }
 
-    // Calculate scratch memory size needed
     int32_t memSize = 0;
     if (s_decoderMemorySizeNeeded) {
         memSize = s_decoderMemorySizeNeeded(
@@ -75,8 +76,8 @@ void Oodle::Initialize(const Settings& settings) {
             static_cast<intptr_t>(settings.chunkSize),
             nullptr));
         if (scratchBound < 0) {
-            // OODLELZ_SCRATCH_MEM_NO_BOUND(-1)
-            memSize = 6 * 1024 * 1024; // 6MB fallback
+            // OODLELZ_SCRATCH_MEM_NO_BOUND (-1)
+            memSize = 6 * 1024 * 1024;
         } else if (scratchBound > memSize) {
             memSize = scratchBound;
         }
@@ -103,10 +104,9 @@ int32_t Oodle::Compress(const uint8_t* input, intptr_t inputSize, uint8_t* outpu
         t_state.scratchMemory.empty() ? nullptr : t_state.scratchMemory.data(),
         static_cast<intptr_t>(t_state.scratchMemory.size()));
 
-    // OodleLZ_Compress returns <= 0 (OODLELZ_FAILED) when the supplied scratch
-    // buffer is too small for the chosen compressor/level. Retry letting Oodle
-    // allocate its own workspace (scratch = null) before giving up — robust against
-    // an undersized bound from OodleLZ_GetCompressScratchMemBound.
+    // <= 0 (OODLELZ_FAILED) also means that the scratch memory is too small for this compressor
+    // and level: OodleLZ_GetCompressScratchMemBound can name too little. Without scratch memory
+    // Oodle allocates its own.
     if (result <= 0 && !t_state.scratchMemory.empty()) {
         result = s_compress(
             static_cast<int32_t>(t_state.settings.compressor),
@@ -124,37 +124,30 @@ intptr_t Oodle::Decompress(const uint8_t* input, intptr_t inputSize, uint8_t* ou
     if (!t_state.initialized)
         throw std::runtime_error("Oodle not initialized on this thread. Call Initialize() first.");
 
-    return s_decompress(
-        input, inputSize,
-        output, outputSize,
-        1,  // fuzzSafe
-        0,  // checkCRC
-        0,  // verbosity
-        nullptr, 0, // dict
-        nullptr, nullptr, // callback
-        t_state.scratchMemory.empty() ? nullptr : t_state.scratchMemory.data(),
-        static_cast<intptr_t>(t_state.scratchMemory.size()),
-        3); // threadPhase
+    const auto decode = [&](void* scratch, intptr_t scratchSize) {
+        return s_decompress(
+            input, inputSize,
+            output, outputSize,
+            1,  // fuzzSafe
+            0,  // checkCRC
+            0,  // verbosity
+            nullptr, 0, // dict
+            nullptr, nullptr, // callback
+            scratch, scratchSize,
+            3); // threadPhase
+    };
+    auto& scratch = t_state.scratchMemory;
+    const auto result = decode(scratch.empty() ? nullptr : scratch.data(),
+                               static_cast<intptr_t>(scratch.size()));
+    // A valid chunk can transiently return a short decode. Retry the same bytes
+    // once with decoder-managed workspace. Bundle still requires the exact size.
+    return result == outputSize ? result : decode(nullptr, 0);
 }
 
 int32_t Oodle::GetCompressedBufferSize() {
     return static_cast<int32_t>(s_getCompressedBufferSizeNeeded(
         static_cast<int32_t>(t_state.settings.compressor),
         static_cast<intptr_t>(t_state.settings.chunkSize)));
-}
-
-int32_t Oodle::GetCompressedBufferSize(intptr_t uncompressedSize) {
-    return static_cast<int32_t>(s_getCompressedBufferSizeNeeded(
-        static_cast<int32_t>(t_state.settings.compressor),
-        uncompressedSize));
-}
-
-void Oodle::Release() {
-    t_state.settings.chunkSize = 0;
-    t_state.settings.enableCompressing = false;
-    t_state.scratchMemory.clear();
-    t_state.scratchMemory.shrink_to_fit();
-    t_state.initialized = false;
 }
 
 } // namespace GGPK

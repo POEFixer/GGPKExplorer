@@ -7,7 +7,10 @@
 #include "core/FileSearcher.h"
 #include "core/ContentSearcher.h"
 #include "core/DatSearcher.h"
+#include "core/SettingsFile.h"
 #include "ui/TreePanel.h"
+#include "ui/FlushGate.h"
+#include "ui/ShellRequests.h"
 #include "ui/StatusBar.h"
 #include "ui/ContentPanel.h"
 #include "ui/SearchDialog.h"
@@ -22,6 +25,7 @@
 #include "core/AsyncTaskRunner.h"
 #include "core/GGPKExplorerSettings.h"
 #include <string>
+#include <utility>
 #include <vector>
 #include <memory>
 #include <future>
@@ -37,35 +41,18 @@ public:
     const char* GetName() const override { return "GGPK Explorer"; }
     bool WantsOverlay() const override { return false; }
 
-    // Phase 7 gate: true if the host's ImGui font atlas has FontAwesome6 glyphs
-    // merged. Probed lazily on first RenderMainContent() so the atlas is built.
-    bool IsFA6Available() const { return m_fa6Available; }
-
-    // Phase 7 / T23 — persisted width of the DatViewer CellEditorPanel. Written
-    // to config/settings.json alongside bookmarks/splitter. Clamped to the
-    // panel's [kMinWidth, kMaxWidth] range on set to mirror the runtime splitter.
-    float GetDatEditorPanelWidth() const { return m_datEditorPanelWidth; }
-    void  SetDatEditorPanelWidth(float w) {
-        if (w < 300.0f) w = 300.0f;
-        if (w > 800.0f) w = 800.0f;
-        m_datEditorPanelWidth = w;
-    }
-
 private:
-    // Core
     GGPKExp::GGPKManager m_Manager;
     GGPKExp::VirtualTree m_Tree;
 
-    // The DAT schema (Resources/dat-schema/schema.min.json, game data the host installs and
-    // updates: PSDK_GAMEDATA_GROUP_DAT_SCHEMA). Every schema loaded this session is kept, newest
-    // last, until the plugin is destroyed: viewers and workers hold raw pointers into a schema
-    // (DatViewer's table, a running search or export), so a reload never frees one in use.
+    // Every DAT schema loaded (Resources/dat-schema/schema.min.json), newest last, kept until the
+    // plugin is destroyed: viewers and workers hold raw pointers into a schema (DatViewer's table, a
+    // running search or export), so a reload never frees one in use.
     // Declared before the panels, so it outlives them.
     std::vector<std::unique_ptr<GGPKExp::DatSchema>> m_datSchemas;
     std::future<std::unique_ptr<GGPKExp::DatSchema>> m_datSchemaLoad;   // a load in flight
     uint64_t m_datSchemaRevision = UINT64_MAX;   // the game-data revision of the last attempt
 
-    // UI panels
     GGPKExp::TreePanel m_TreePanel;
     GGPKExp::StatusBarState m_StatusBar;
     GGPKExp::ContentPanel m_ContentPanel;
@@ -81,48 +68,44 @@ private:
     std::unique_ptr<GGPKExp::ExtractDialog> m_extractDialog;
     std::unique_ptr<GGPKExp::SaveAsExporter> m_saveAsExporter;
 
-    // Settings
     float m_SplitterRatio = 0.25f;
     std::string m_GgpkPath;
-    bool m_isLoaded = false;
+    std::unique_ptr<GGPKExp::SettingsFile> m_settingsFile;   // config/settings.json
+    std::unique_ptr<GGPKExp::SettingsFile> m_uiSettingsFile; // config/ui.json
 
-    // State
+    // What the user asked for next: posted from anywhere, run by RunRequest.
+    GGPKExp::ShellRequestGate m_requests;
+    // The shown file was rewritten in the archive while it holds unsaved edits.
+    bool m_shownFileChanged = false;
+
     bool m_OodleInitialized = false;
-    bool m_ggpkLoadPending = false;  // deferred load: show spinner 1 frame, then load
-    bool m_savePending = false;      // async save: show spinner while flushing writes
+    // The entry shown: a file in the content panel, or the folder last opened
     std::string m_SelectedFilePath;
     bool m_SelectedIsDirectory = false;
 
-    // FA6 atlas probe (Phase 7 gate). Deferred to first render so the host's
-    // font atlas is guaranteed built before probing, and repeated whenever the
-    // host rebuilds its atlas (a language change reloads the fonts).
+    // Whether the host's fonts have the FontAwesome 6 icons (probed by RenderMainContent)
     bool m_fa6Available = false;
     bool m_fa6Checked = false;
     const void* m_fa6Atlas = nullptr;      // the atlas probed ...
     unsigned int m_fa6AtlasFontId = 0;     // ... and its first font's FontId then
 
-    // Phase 7 / T23 — persisted width of the DatViewer right-hand editor panel.
-    // Loaded from settings.json in LoadSettings; written back in SaveSettings
-    // after querying the current value from ContentPanel.
-    float m_datEditorPanelWidth = 400.0f;
-
-    // Async task runner (for non-blocking GGPK open)
+    // The viewers' background work (a table's rows, a skill tree)
     std::unique_ptr<GGPKExp::AsyncTaskRunner> m_taskRunner;
-    std::future<GGPKExp::Result<void>> m_openFuture;
-    std::future<std::string> m_saveFuture;   // the auto-flush: empty on success, else why
 
-    // UI settings (panel state, speed) shared across animation viewers.
+    // Closes and opens the archive on a thread of its own (CloseArchive). While the task is there
+    // m_Manager is the task's alone: the drawing thread must not even ask it whether it is open.
+    std::future<GGPKExp::Result<void>> m_archiveTask;
+    bool m_archiveOpens = false;             // it opens an archive (else it only closes one)
+    std::string m_openError;                 // why the last open failed
+
+    // The background save to disk of the files written into the archive's buffer
+    GGPKExp::FlushGate m_flush;
+    std::future<std::string> m_saveFuture;   // empty on success, else why
+
+    // config/ui.json: the model view and the skill tree read and write it through pointers.
     GGPKExp::GGPKExplorerUiSettings m_uiSettings;
 
-    // Sentinel: true once we've committed to managing ui.json this session
-    // (OnEnable ran, or the user made the first change). Guards against
-    // SaveSettings() overwriting a valid ui.json with defaults when a loaded
-    // plugin never had OnEnable fire (disabled in metadata, but SaveAll still
-    // calls SaveSettings on it).
-    bool m_uiSettingsLoaded = false;
-
-    // Debounced save: dirty tick-count written when something changes;
-    // 0 means "nothing pending".
+    // GetTickCount of the last change not saved yet, 0 = none
     uint32_t m_uiSettingsDirtyTickMs = 0;
     static constexpr uint32_t kSaveDebounceMs = 500;
 
@@ -131,20 +114,43 @@ private:
     void PollDatSchema();
     void UseDatSchema(GGPKExp::DatSchema* schema);
     void LoadSettings();
+    void ReadSettings(const nlohmann::json& j);
+    nlohmann::json CurrentSettings() const;
     std::string ReadSmootherGGPKPath();
 
-    // Archive lifecycle. Every background job (extraction, Save As, content search and
-    // replace, the DAT viewer's reference scan, the auto-flush) holds records of the index
-    // or nodes of the tree: StopBackgroundJobs cancels and joins them all before anything
-    // flushes or closes the archive (Load, Unload, F5, OnDisable go through ResetLoadedState).
-    void StartLoad();
-    void FinishLoad(const GGPKExp::Result<void>& result);
+    // Archive lifecycle. Every background job (extraction, Save As, searches and replaces, the
+    // DAT viewer's reference scan, Quick Jump's search, the save to disk) holds records of the
+    // index or nodes of the tree: StopBackgroundJobs cancels and joins them all before the
+    // archive closes.
+    // One reader is cancelled, not joined, and no job AnyJobRunning counts: the model view's
+    // texture reader (MeshMaterial). Its read in flight may overlap a save to disk: it holds the
+    // index's storage lock while it reads through the index, and a save never touches the
+    // streamed bundles it reads otherwise. GGPKManager::Close waits for it.
+    void CloseArchive(bool openAgain);
+    void FinishArchiveTask(const GGPKExp::Result<void>& opened);
     void StopBackgroundJobs();
-    void FlushPendingWrites();
-    void ResetLoadedState();
+    void DropArchiveViews();
     bool AnyJobRunning() const;
+
+    // Upkeep that must go on while the tab or the menu is hidden: outcomes of jobs, the answer of
+    // a file dialog, the save to disk. Draws nothing.
+    void TickJobs();
+    void TakeSaveResult(std::string error);
+
+    void NavigateTo(const std::string& path, int line = -1, int row = -1,
+                    GGPKExp::NavHistory::Step step = GGPKExp::NavHistory::Step::Visit);
+    void FollowLink(const std::string& link, int row);
+    GGPKExp::UnsavedWork Unsaved() const;
+    bool RunRequest();
+    void Show(const GGPKExp::ShellRequest& request);
+    // Files of the archive have new content: sizes, and the shown file if it is one of them.
+    void FilesWritten(const std::vector<std::pair<std::string, int64_t>>& files);
+    void RenderQuestion();
+
+    void RegisterShortcuts();
+    void OpenSearchHere(GGPKExp::SearchDialog::Tab tab);
+    void RenderToolbar();
+    void RenderSaveFailure();
+    void RenderContent();
     void HandleContextMenuActions();
-    void NavigateToPath(const std::string& path);
-    void ExpandAllRecursive(const std::string& path);
-    void CollapseAllRecursive(const std::string& path);
 };

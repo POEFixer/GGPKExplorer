@@ -9,7 +9,6 @@ namespace GGPKExp::ImageExport {
 
 namespace {
 
-// RGBA8 pixels as PNG bytes.
 bool RgbaToPngBytes(const uint8_t* pixels, int width, int height, int strideBytes,
                     std::vector<uint8_t>& png, std::string* err) {
     if (!pixels || width <= 0 || height <= 0) { if (err) *err = "invalid image"; return false; }

@@ -6,13 +6,18 @@
 
 namespace GGPKExp {
 
-std::string ExtractTableName(const std::string& filePath) {
-    std::filesystem::path p(filePath);
-    std::string stem = p.stem().string();
-    // Handle .datc64 -> stem is "Name.datc64" minus last ext, but .datc64 has double ext pattern
-    // Actually stem() already strips the last extension, so "Foo.datc64" -> stem = "Foo"
-    // But "Foo.dat64" -> stem = "Foo", "Foo.dat" -> stem = "Foo"
-    return stem;
+std::string ExtractTableName(const std::string& path) {
+    const size_t slash = path.rfind('/');
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    const size_t dot = name.rfind('.');
+    if (dot != std::string::npos) name.resize(dot);
+    return name;
+}
+
+static std::string ToLowerAscii(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
 }
 
 ColumnType DatSchema::ParseColumnType(const std::string& typeStr) const {
@@ -31,39 +36,11 @@ ColumnType DatSchema::ParseColumnType(const std::string& typeStr) const {
     return ColumnType::I32;
 }
 
-std::string DatSchema::TypeToString(const ColumnDef& col) const {
-    if (!col.refTable.empty()) return col.refTable;
-    switch (col.type) {
-    case ColumnType::Bool:       return "bool";
-    case ColumnType::U8:         return "u8";
-    case ColumnType::I16:        return "i16";
-    case ColumnType::U16:        return "u16";
-    case ColumnType::I32:        return "i32";
-    case ColumnType::U32:        return "u32";
-    case ColumnType::F32:        return "f32";
-    case ColumnType::String:     return "string";
-    case ColumnType::Row:        return "row";
-    case ColumnType::ForeignRow: return "rid";
-    case ColumnType::EnumRow:    return "enumrow";
-    case ColumnType::Array:      return "array";
-    default:                     return "unknown";
-    }
-}
-
 bool DatSchema::Load(const std::filesystem::path& jsonPath) {
-    // fs::path has a native (wide on Windows) representation, so the
-    // ifstream ctor opens the actual file even when the parent directory
-    // contains non-ASCII chars.
     std::ifstream fileStream{jsonPath};
     if (!fileStream.is_open()) {
-        try {
-            // path::string() throws under the default C locale when the path
-            // has non-ASCII chars. Best-effort error message — if it throws,
-            // fall back to a generic message.
-            m_error = "Cannot open schema file: " + jsonPath.string();
-        } catch (...) {
-            m_error = "Cannot open schema file (non-ASCII path)";
-        }
+        const std::u8string shown = jsonPath.u8string();   // UTF-8, never the ANSI code page
+        m_error = "Cannot open schema file: " + std::string(shown.begin(), shown.end());
         return false;
     }
 
@@ -86,7 +63,7 @@ bool DatSchema::Load(const std::filesystem::path& jsonPath) {
     for (const auto& tbl : root["tables"]) {
         if (!tbl.contains("name") || !tbl["name"].is_string()) continue;
 
-        // Filter by validFor & 2 (PoE2)
+        // validFor: bit 1 = PoE1, bit 2 = PoE2
         if (tbl.contains("validFor") && tbl["validFor"].is_number_integer()) {
             int validFor = tbl["validFor"].get<int>();
             if ((validFor & 2) == 0) continue;
@@ -101,6 +78,7 @@ bool DatSchema::Load(const std::filesystem::path& jsonPath) {
                 ColumnDef cd;
                 if (colJson.contains("name") && colJson["name"].is_string())
                     cd.name = colJson["name"].get<std::string>();
+                cd.isHash = ToLowerAscii(cd.name).find("hash") != std::string::npos;
 
                 if (colJson.contains("type") && colJson["type"].is_string())
                     cd.type = ParseColumnType(colJson["type"].get<std::string>());
@@ -137,10 +115,8 @@ bool DatSchema::Load(const std::filesystem::path& jsonPath) {
             totalSize += GetColumnByteSize(c);
         st.totalRowSize = totalSize;
 
-        std::string key = st.name;
-        std::transform(key.begin(), key.end(), key.begin(),
-            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        m_tables[key] = std::move(st);
+        std::string key = ToLowerAscii(st.name);
+        m_tables[std::move(key)] = std::move(st);
     }
 
     m_loaded = true;
@@ -148,27 +124,8 @@ bool DatSchema::Load(const std::filesystem::path& jsonPath) {
 }
 
 const SchemaTable* DatSchema::FindTable(const std::string& datFileName) const {
-    std::string key = datFileName;
-    std::transform(key.begin(), key.end(), key.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    auto it = m_tables.find(key);
+    auto it = m_tables.find(ToLowerAscii(datFileName));
     return (it != m_tables.end()) ? &it->second : nullptr;
-}
-
-std::string DatSchema::GenerateSchemaText(const SchemaTable& table) const {
-    std::string text = "type " + table.name + " {\n";
-    for (const auto& col : table.columns) {
-        text += "  " + col.name + ": ";
-        if (col.isArray) text += "array<";
-        text += TypeToString(col);
-        if (col.isArray) text += ">";
-        if (col.isInterval) text += " (interval)";
-        text += "\n";
-    }
-    text += "}\n";
-    text += "\nRow size: " + std::to_string(table.totalRowSize) + " bytes\n";
-    text += "Columns: " + std::to_string(table.columns.size()) + "\n";
-    return text;
 }
 
 } // namespace GGPKExp

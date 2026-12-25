@@ -45,13 +45,12 @@ void TerrainViewer::RenderPathLink(const char* label, const std::string& path) {
 }
 
 void TerrainViewer::Render() {
-    if (!m_loaded) { ImGui::TextDisabled("No data loaded"); return; }
     if (!m_error.empty()) {
         ImGui::TextColored(ImVec4(1, 0.3f, 0.3f, 1), "Parse error: %s", m_error.c_str());
         return;
     }
+    if (!m_loaded) { ImGui::TextDisabled("No data loaded"); return; }
 
-    // -- Header --
     ImGui::SeparatorText("Header");
     if (ImGui::BeginTable("##TdtHeader", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg,
                           ImVec2(450, 0))) {
@@ -78,7 +77,6 @@ void TerrainViewer::Render() {
         ImGui::EndTable();
     }
 
-    // -- Referenced Files --
     ImGui::SeparatorText("Referenced Files");
     RenderPathLink("Geometry:", m_tdt.tgtPath);
     if (!m_tdt.tileName.empty()) {
@@ -86,7 +84,6 @@ void TerrainViewer::Render() {
     }
     RenderPathLink("Ground Type:", m_tdt.groundTypePath);
 
-    // -- Ground Type Refs --
     ImGui::SeparatorText("Ground Type References");
     if (ImGui::BeginTable("##TdtGround", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg,
                           ImVec2(300, 0))) {
@@ -106,7 +103,6 @@ void TerrainViewer::Render() {
         ImGui::EndTable();
     }
 
-    // -- Edge Data --
     ImGui::SeparatorText("Edge Data");
     {
         char buf[128];
@@ -119,7 +115,6 @@ void TerrainViewer::Render() {
         ImGui::TextUnformatted(buf);
     }
 
-    // -- Raw Data Hex View --
     if (m_tdt.dataSectionOffset > 0 && m_tdt.dataSectionOffset < m_tdt.rawData.size()) {
         ImGui::SeparatorText("Data Section (hex)");
 
@@ -142,11 +137,9 @@ void TerrainViewer::Render() {
                 size_t absOffset = dataStart + rowOffset;
                 int count = static_cast<int>((std::min)(static_cast<size_t>(bytesPerRow), dataSize - rowOffset));
 
-                // Address
                 char line[256];
                 int p = snprintf(line, sizeof(line), "%06X  ", static_cast<uint32_t>(absOffset));
 
-                // Hex bytes
                 for (int i = 0; i < bytesPerRow; ++i) {
                     if (i == 8) line[p++] = ' ';
                     if (i < count)
@@ -155,7 +148,6 @@ void TerrainViewer::Render() {
                         p += snprintf(line + p, sizeof(line) - p, "   ");
                 }
 
-                // ASCII
                 line[p++] = ' ';
                 line[p++] = '|';
                 for (int i = 0; i < count; ++i) {

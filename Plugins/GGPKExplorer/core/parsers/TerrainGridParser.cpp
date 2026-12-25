@@ -30,7 +30,6 @@ Result<TdtData> ParseTdt(const uint8_t* data, size_t size) {
     TdtData result;
     result.rawData.assign(data, data + size);
 
-    // Header: version + total wchar count
     result.version = reader.Read<uint32_t>();
     uint32_t totalWcharCount = reader.Read<uint32_t>();
     if (!reader.IsValid())
@@ -39,7 +38,6 @@ Result<TdtData> ParseTdt(const uint8_t* data, size_t size) {
     if (totalWcharCount > 100000)
         return Result<TdtData>::Fail("Wchar count too large: " + std::to_string(totalWcharCount));
 
-    // Read the UTF-16LE string section
     size_t stringBytesNeeded = static_cast<size_t>(totalWcharCount) * 2;
     if (reader.Remaining() < stringBytesNeeded)
         return Result<TdtData>::Fail("Not enough data for string section");
@@ -48,7 +46,7 @@ Result<TdtData> ParseTdt(const uint8_t* data, size_t size) {
     if (!reader.IsValid())
         return Result<TdtData>::Fail("Failed to read string section");
 
-    // Split on null terminators to extract up to 3 strings
+    // Up to three null-terminated strings.
     size_t pos = 0;
     auto extractNext = [&]() -> std::string {
         if (pos >= wcharData.size()) return {};
@@ -59,31 +57,27 @@ Result<TdtData> ParseTdt(const uint8_t* data, size_t size) {
         return s;
     };
 
-    result.tgtPath = extractNext();        // always present
-    result.tileName = extractNext();       // optional
-    result.groundTypePath = extractNext(); // optional
+    result.tgtPath = extractNext();
+    result.tileName = extractNext();
+    result.groundTypePath = extractNext();
 
-    // Data section starts here
     result.dataSectionOffset = reader.Position();
 
-    // Parse known data section fields if enough data remains
-    // Layout: u32 gridW, u32 zero, u32 gridH, 14B edges, 2B tile_dims, 16B ground_refs
-    constexpr size_t minDataSection = 4 + 4 + 4 + 14 + 2 + 16; // = 44 bytes
+    // Data section: u32 gridWidth, u32 0, u32 gridHeight, 14 edge bytes, u8 tileWidth,
+    // u8 tileHeight, 4 x u32 ground references.
+    constexpr size_t minDataSection = 4 + 4 + 4 + 14 + 2 + 16;
     if (reader.Remaining() >= minDataSection) {
         result.gridWidth = reader.Read<uint32_t>();
         reader.Read<uint32_t>(); // always 0
         result.gridHeight = reader.Read<uint32_t>();
 
-        // 14 bytes edge data
         auto edgeBytes = reader.ReadBytes(14);
         if (edgeBytes.size() == 14)
             std::memcpy(result.edgeData, edgeBytes.data(), 14);
 
-        // 2 bytes tile dimensions
         result.tileWidth = reader.Read<uint8_t>();
         result.tileHeight = reader.Read<uint8_t>();
 
-        // 4 uint32 ground type references
         for (int i = 0; i < 4; ++i)
             result.groundTypeRefs[i] = reader.Read<uint32_t>();
     }

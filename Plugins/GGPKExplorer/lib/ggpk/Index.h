@@ -20,7 +20,7 @@ class IBundleFactory;
 class DirectoryNode;
 class FileNode;
 
-/// Index DirectoryRecord as stored in the binary index data.
+/// A directory of the index, as stored: which bytes of the directory bundle hold its paths.
 #pragma pack(push, 4)
 struct IndexDirectoryRecord {
     uint64_t pathHash;
@@ -57,23 +57,36 @@ struct ReadFilesResult {
 using ReadFilesSink = std::function<void(size_t position, FileRecord* record,
                                          std::vector<uint8_t>&& bytes, const std::string* error)>;
 
-/// Manages the _.index.bin file - the master index of all bundled files.
-/// Supports both Steam (disk-based) and Standalone (GGPK-based) installations.
+/// Where an Index keeps its own bundle when that is not a file of its own (Content.ggpk).
+class IIndexStorage {
+public:
+    virtual ~IIndexStorage() = default;
+
+    /// The index bundle as it is stored now. Throws when it cannot be read whole.
+    virtual std::vector<uint8_t> Read() = 0;
+
+    /// Whether the storage still holds what the last Read or Replace of this object saw.
+    virtual bool IsCurrent() const = 0;
+
+    /// Puts a new index bundle in its place, all or nothing: on an exception the old one stays.
+    virtual void Replace(const std::vector<uint8_t>& bundleBytes) = 0;
+};
+
+/// _.index.bin, the master index of all bundled files: a file of its own (Steam, Epic) or a
+/// record of Content.ggpk (standalone client).
 class Index {
 public:
-    /// Open an index from a file path (Steam/Epic: path to _.index.bin, UTF-8).
-    /// The base directory (parent of _.index.bin) is used for bundle resolution.
-    /// ReadWrite: _.index.bin read-write first; when only a read-only open succeeds (the
-    /// running game) the index is read-only (IsReadOnly). ReadOnly: never asks for write
-    /// access and releases _.index.bin once it is read. A read-only index refuses
-    /// FileRecord::Write and Save with a clear error; reads always open bundles read-only.
+    /// Opens the _.index.bin at `filePath` (UTF-8). Without a factory the bundles are looked up
+    /// in its folder. ReadWrite: when _.index.bin cannot be replaced (the running game holds it)
+    /// the index is read-only (IsReadOnly). ReadOnly: never asks for write access. A read-only
+    /// index refuses FileRecord::Write and Save with a clear error. No handle on _.index.bin is
+    /// held once it is read; reads always open bundles read-only.
     explicit Index(const std::string& filePath, bool parsePaths = true,
                    std::unique_ptr<IBundleFactory> factory = nullptr,
                    OpenMode mode = OpenMode::ReadWrite);
 
-    /// Open an index from raw bundle data (for BundledGGPK).
-    Index(std::vector<uint8_t> bundleData, bool parsePaths = true,
-          std::unique_ptr<IBundleFactory> factory = nullptr,
+    /// Opens an index kept in `storage` (BundledGGPK), which must outlive it.
+    Index(IIndexStorage& storage, bool parsePaths, std::unique_ptr<IBundleFactory> factory,
           OpenMode mode = OpenMode::ReadWrite);
 
     ~Index();
@@ -81,86 +94,69 @@ public:
     Index(const Index&) = delete;
     Index& operator=(const Index&) = delete;
 
-    /// Maximum bundle size for writing (default 200 MiB)
+    /// A custom bundle that reached this size gets no more writes.
     int32_t maxBundleSize = 200 * 1024 * 1024;
 
-    /// Get all bundle records
     const std::vector<std::unique_ptr<BundleRecord>>& GetBundles() const { return m_bundles; }
 
-    /// Get all file records (hash -> FileRecord*)
+    /// The file records by path hash.
     const std::unordered_map<uint64_t, std::unique_ptr<FileRecord>>& GetFiles() const { return m_files; }
 
-    /// Parse all file paths from the directory bundle data.
-    /// Returns number of paths that failed to parse.
+    /// Gives every record its path. Returns the number of stored paths without a record. A
+    /// read-only index opened without paths no longer holds the data for it: throws.
     int ParsePaths();
 
-    /// Build the directory tree. ParsePaths() must have been called first.
+    /// The directory tree. Without ignoreNullPath every record needs a path (ParsePaths), else throws.
     std::unique_ptr<DirectoryNode> BuildTree(bool ignoreNullPath = false);
 
-    /// Get a file by its full path (forward-slash separated).
-    /// Does NOT require BuildTree().
+    /// The file at a full path (forward slashes, any letter case) or nullptr. Needs neither
+    /// ParsePaths nor BuildTree.
     FileRecord* TryGetFile(const std::string& path);
 
-    /// Compute the name hash for a path.
     uint64_t ComputeNameHash(const std::string& path) const;
 
-    /// Save the index back to disk. Must be called after Write() operations.
-    /// Clears the read cache first (records may change bundles; bundles are rewritten).
+    /// Save every Write since the last Save: the custom bundles first, then the index in one
+    /// step. Until that step the index on disk stays valid, and so does every byte it names;
+    /// after an exception Save may be called again. Refused when another program changed the
+    /// index since it was read. Does nothing when nothing was written.
     void Save();
 
-    // --- Read cache -------------------------------------------------------------------
-    // FileRecord::Read() (and ReadFiles) keep up to 32 read-only bundles open and up to
-    // 64 MiB of decoded chunks (ReadCache). Release them after a job:
+    /// FileRecord::Read and ReadFiles keep up to 32 read-only bundles open and up to 64 MiB of
+    /// decoded chunks (ReadCache): release them after a job.
     void TrimReadCache() { m_readCache.Clear(); }
-    /// maxBundles 0 keeps no bundle open between reads; chunkBudget 0 caches no chunk.
     void SetReadCacheLimits(size_t maxBundles, size_t chunkBudgetBytes) {
         m_readCache.SetLimits(maxBundles, chunkBudgetBytes);
     }
     ReadCacheStats GetReadCacheStats() const { return m_readCache.Stats(); }
-    /// A held custom (LibGGPK3/) bundle is checked against its file when it is acquired and
-    /// its last check is older than this (default ReadCache::kRecheckInterval, 1 ms; zero:
-    /// on every acquire). This Index's own Write and Save never depend on it.
+    /// ReadCache::SetRecheckInterval. This Index's own Write and Save never depend on it.
     void SetReadCacheRecheckInterval(std::chrono::nanoseconds interval) {
         m_readCache.SetRecheckInterval(interval);
     }
 
-    // --- Batch read -------------------------------------------------------------------
-    /// Read many files at once: sorted by (bundle, offset), whole bundles per worker, each
-    /// run of neighbouring files decoded once (one contiguous compressed read per run)
-    /// within options.maxRunBytes per worker; never a blind ReadAll of a bundle. Files whose
-    /// data sits in the pending write buffer (or whose location changes during the batch)
-    /// go through the normal FileRecord::Read path, as do the files of a run that failed to
-    /// decode (so each gets exactly FileRecord::Read's outcome). A file's error (missing
-    /// bundle, corrupt chunk, bad range) is reported to the sink and the batch goes on. `cancel` is checked
-    /// per run and per file. The sink is called from the worker threads (see
-    /// ReadFilesOptions) in bundle order, not in `records` order; write-buffer files are
-    /// delivered last, on the calling thread. No library lock is held while the sink runs:
-    /// it may Read, Write and Save (a Save may even remove a custom bundle the batch has
-    /// still to read; its files are then read the normal way). An exception thrown by the
-    /// sink stops the batch and is rethrown here after every worker has stopped; no
-    /// exception ever escapes a worker thread. Null records are reported as errors.
+    /// Reads many files at once. Each worker takes whole bundles and decodes every run of
+    /// neighbouring files once, within options.maxRunBytes. Files in the pending write buffer,
+    /// files that move during the batch and the files of a run that failed to decode go
+    /// through FileRecord::Read instead, last, on the calling thread; so every file has the
+    /// outcome FileRecord::Read gives it.
     ///
-    /// Which bytes a sink call gets when sink calls rewrite files: each file is checked
-    /// against its location under the library's lock when its run is decoded (and its
-    /// bundle reopened if a save rewrote it); the run's bytes are copies, handed out after
-    /// that without the lock. So a file written (FileRecord::Write) before its run is
-    /// decoded is delivered with its new bytes, through the normal read path after the
-    /// batch's own runs. A file written after its run was decoded and before its own sink
-    /// call is delivered with the bytes it had when its run was decoded, its content before
-    /// that Write: a later file of the same run (a run spans at most maxRunBytes of decoded
-    /// chunks), or with several workers a file of a run another worker decoded and has not
-    /// handed out yet (serializeSink does not prevent this; workers 1 does). The record
-    /// passed is the live one: its next FileRecord::Read gives the new bytes. A Save
-    /// changes no bytes already decoded.
+    /// The sink gets the files in bundle order, not in `records` order, on the worker threads
+    /// (see ReadFilesOptions). A file's error (missing bundle, corrupt chunk, bad range, null
+    /// record) goes to the sink and the batch goes on. `cancel` is checked per run and per file.
+    /// An exception of the sink stops the batch and is rethrown here once every worker has
+    /// stopped.
+    ///
+    /// No library lock is held while the sink runs: it may Read, Write and Save (a Save may
+    /// even remove a custom bundle the batch has still to read). A file written before its run
+    /// is decoded is delivered with its new bytes. A file written after that and before its own
+    /// sink call is delivered with its old ones: a later file of the same run, or with several
+    /// workers a file of a run another worker has not handed out yet (serializeSink does not
+    /// prevent this; workers 1 does). The record passed is the live one: its next
+    /// FileRecord::Read gives the new bytes.
     ReadFilesResult ReadFiles(const std::vector<FileRecord*>& records, const ReadFilesSink& sink,
                               const std::atomic<bool>* cancel = nullptr, unsigned workers = 0);
     ReadFilesResult ReadFiles(const std::vector<FileRecord*>& records, const ReadFilesSink& sink,
                               const std::atomic<bool>* cancel, const ReadFilesOptions& options);
 
-    /// Get the base bundle (for BundledGGPK write-back)
-    Bundle* GetBaseBundle() { return m_baseBundle.get(); }
-
-    /// Get the bundle factory
     IBundleFactory* GetFactory() const { return m_factory.get(); }
 
     /// True when writes are refused: opened ReadOnly, _.index.bin / Content.ggpk could
@@ -182,18 +178,28 @@ private:
     friend class FileRecord;
     friend class BundleRecord;
 
-    /// Parse the raw binary index data.
+    /// Read and parse m_baseBundle, then release what only that needed.
+    void Load(bool parsePaths);
+
     void ParseIndexData(const std::vector<uint8_t>& data);
 
-    /// Get an available custom bundle for writing, or create a new one.
-    /// Returns the bundle and sets originalSize to the existing data size.
-    Bundle* GetBundleToWrite(int32_t& originalSize);
+    /// The uncompressed _.index.bin of the current records. Renumbers the bundles.
+    std::vector<uint8_t> SerializeIndexData();
 
-    /// Create a new bundle and add it to the bundles list.
-    Bundle* CreateBundle(const std::string& bundlePath);
+    /// Set m_bundleToWrite and m_writeBuffer: a custom bundle with room and its content, or a
+    /// new one. On an exception neither is set.
+    void OpenBundleToWrite();
+
+    /// Save the write buffer to its bundle and close it. On an exception both stay, for
+    /// another try.
+    void SaveBundleToWrite();
 
     /// Save under the caller's locks (m_storageMutex exclusive + ioMutex).
     void SaveLocked();
+
+    /// Throws when another program changed the index since it was read or last saved: its
+    /// records would be overwritten by older ones, and bundles it names rewritten.
+    void ThrowIfChangedOnDisk() const;
 
     /// Read [offset, offset + size) of `record`'s bundle on disk through the read cache.
     /// The caller holds m_storageMutex shared.
@@ -206,7 +212,8 @@ private:
     std::shared_ptr<const DecodedChunk> GetChunk(Bundle& bundle, const BundleRecord* record, int32_t chunk);
 
     std::unique_ptr<IBundleFactory> m_factory;
-    std::unique_ptr<Bundle> m_baseBundle;
+    IIndexStorage* m_storage = nullptr;       // where m_baseBundle is kept; nullptr: its own file
+    std::unique_ptr<Bundle> m_baseBundle;     // _.index.bin: header and chunk table, storage released
 
     /// Readers hold it shared while they read bundle files; Write and Save hold it
     /// exclusive (they rewrite bundle files, move records, erase BundleRecords). Taken
@@ -223,17 +230,23 @@ private:
     /// another thread, a ReadFiles snapshot) never dangles. A handful per session.
     std::vector<std::unique_ptr<BundleRecord>> m_retiredBundles;
     std::unordered_map<uint64_t, std::unique_ptr<FileRecord>> m_files;
+    /// The records in the order of the index that was read, for Save: the game's own order
+    /// compresses about 5 percent better than the map's. Empty when read-only.
+    std::vector<FileRecord*> m_fileOrder;
     std::vector<IndexDirectoryRecord> m_directories;
-    std::vector<uint8_t> m_directoryBundleData;
+    std::vector<uint8_t> m_directoryBundleData;   // empty when read-only, once the paths are parsed
 
-    // Custom bundles created by this library for writing
+    // The bundles made for changed files (BundleRecord::IsCustom).
     std::vector<BundleRecord*> m_customBundles;
+    /// Files of the bundles Save dropped, which the index on disk still names: deleted, and
+    /// their names free again, once the new index is in place.
+    std::vector<std::string> m_deleteOnCommit;
 
-    // Currently open bundle for writing
-    Bundle* m_bundleToWrite = nullptr;
-    std::unique_ptr<Bundle> m_bundleToWriteOwned;
+    // The custom bundle that takes the writes, and its whole new content.
+    std::unique_ptr<Bundle> m_bundleToWrite;
     std::vector<uint8_t> m_writeBuffer;
 
+    bool m_unsaved = false;                   // a record changed since the last save
     bool m_pathsParsed = false;
     bool m_useMurmurHash = true;
     bool m_readOnly = false;
@@ -241,8 +254,6 @@ private:
 
     /// Throws a clear error when the index is read-only.
     void ThrowIfReadOnly() const;
-
-    static constexpr const char* CUSTOM_BUNDLE_BASE_PATH = "LibGGPK3/";
 };
 
 } // namespace GGPK

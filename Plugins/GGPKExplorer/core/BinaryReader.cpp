@@ -1,5 +1,4 @@
 #include "BinaryReader.h"
-#include <algorithm>
 
 namespace GGPKExp {
 
@@ -7,7 +6,7 @@ BinaryReader::BinaryReader(const uint8_t* data, size_t size)
     : m_data(data), m_size(size) {}
 
 std::string BinaryReader::ReadString(size_t len) {
-    if (m_pos + len > m_size) {
+    if (len > Remaining()) {
         m_valid = false;
         return {};
     }
@@ -17,11 +16,11 @@ std::string BinaryReader::ReadString(size_t len) {
 }
 
 std::u16string BinaryReader::ReadWString(size_t len) {
-    size_t byteLen = len * sizeof(char16_t);
-    if (m_pos + byteLen > m_size) {
+    if (len > Remaining() / sizeof(char16_t)) {
         m_valid = false;
         return {};
     }
+    const size_t byteLen = len * sizeof(char16_t);
     std::u16string result(len, u'\0');
     std::memcpy(result.data(), m_data + m_pos, byteLen);
     m_pos += byteLen;
@@ -29,7 +28,7 @@ std::u16string BinaryReader::ReadWString(size_t len) {
 }
 
 std::vector<uint8_t> BinaryReader::ReadBytes(size_t count) {
-    if (m_pos + count > m_size) {
+    if (count > Remaining()) {
         m_valid = false;
         return {};
     }
@@ -39,7 +38,7 @@ std::vector<uint8_t> BinaryReader::ReadBytes(size_t count) {
 }
 
 void BinaryReader::Skip(size_t bytes) {
-    if (m_pos + bytes > m_size) {
+    if (bytes > Remaining()) {
         m_valid = false;
         m_pos = m_size;
         return;

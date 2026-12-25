@@ -1,4 +1,5 @@
 #pragma once
+#include "FileAccess.h"
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -33,22 +34,21 @@ struct ReadCacheStats {
 struct DecodedChunk {
     std::unique_ptr<uint8_t[]> data;
     int32_t size = 0;
+    FileIdentity source;   // the bundle file it was decoded from (Bundle::GetIdentity)
 };
 
-/// Per-Index read cache (never static; freed with the Index): a small LRU of open
-/// read-only bundles and a byte-budgeted LRU of decoded chunks, keyed by BundleRecord*.
-/// Thread-safe. Entries are handed out as shared_ptr, so eviction or Clear never frees a
-/// bundle or chunk a reader still uses. Bundles that cannot be read concurrently (a custom
-/// factory's read-write open) are handed out but never kept. The Index invalidates a
-/// bundle when it saves it and clears everything on Index::Save; a cached bundle is never
-/// handed to the write path (which opens its own, read-write first). A bundle another Index
-/// or program may rewrite (a custom LibGGPK3/ bundle: `validate`) is re-checked against its
-/// file (size, last-write time, still named) when it is acquired and its last check is
-/// kRecheckInterval old, and reopened, its chunks dropped, when the file changed: every
-/// acquire that starts kRecheckInterval or more after a rewrite completed sees it, and a
-/// burst of reads pays one check (about 2 us) per interval. Its chunks are dropped when it is
-/// opened again after an eviction, and a cached chunk of another decoded size than the
-/// bundle now gives is never served.
+/// An Index's read cache: a small LRU of open read-only bundles and a byte-budgeted LRU of
+/// decoded chunks, keyed by BundleRecord*. Thread-safe. Entries are handed out as shared_ptr, so
+/// eviction or Clear never frees a bundle or chunk a reader still uses. The Index invalidates a
+/// bundle when it saves it and clears everything on Index::Save; the write path opens its own
+/// bundles, never a cached one. Implemented in Index.cpp.
+///
+/// A bundle that another Index or program may rewrite (a custom LibGGPK3/ bundle: `validate`) is
+/// checked against its file (size, last-write time, still named) when it is acquired and its
+/// last check is at least the recheck interval old; when the file changed it is reopened and its
+/// chunks are dropped. So an acquire that starts an interval after a rewrite sees it, and a
+/// burst of reads pays one check (about 2 us) per interval. A cached chunk of another version of
+/// the file than the reader's is never served.
 class ReadCache {
 public:
     static constexpr size_t kDefaultMaxBundles = 32;
@@ -60,13 +60,14 @@ public:
     ReadCache& operator=(const ReadCache&) = delete;
 
     /// The record's read-only bundle: held, or opened through factory.OpenForRead (outside
-    /// the lock). Every open updates the record's uncompressed size from the fresh header
-    /// (as every bundle open always did). `validate`: the bundle's file may change under us
-    /// (see the class comment; Bundle::IsUnchangedOnDisk). Throws what the factory throws.
+    /// the lock). Every open updates the record's uncompressed size from the fresh header.
+    /// `validate`: see the class comment. Throws what the factory throws.
     std::shared_ptr<Bundle> AcquireBundle(BundleRecord* record, IBundleFactory& factory, bool validate = false);
 
-    /// A cached chunk of `decodedSize` bytes (a cached one of another size is stale: dropped).
-    std::shared_ptr<const DecodedChunk> FindChunk(const BundleRecord* record, int32_t chunk, int32_t decodedSize);
+    /// A cached chunk of `decodedSize` bytes from the file `source` (another one is stale:
+    /// dropped).
+    std::shared_ptr<const DecodedChunk> FindChunk(const BundleRecord* record, int32_t chunk, int32_t decodedSize,
+                                                  const FileIdentity& source);
     void PutChunk(const BundleRecord* record, int32_t chunk, std::shared_ptr<const DecodedChunk> data);
 
     /// Drop the bundle and its chunks (the bundle's file changed or will change).

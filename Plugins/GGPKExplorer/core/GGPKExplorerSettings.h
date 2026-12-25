@@ -1,20 +1,19 @@
 #pragma once
 
+#include "../lib/json.hpp"
+
 #include <string>
-#include <filesystem>
 
 namespace GGPKExp {
 
-// Panel state that persists between sessions.
-// Owned by the plugin, used by the model view (MeshViewer).
+// Of the model view (MeshViewer), which writes into the plugin's copy.
 struct AnimationPanelState {
     bool  collapsed   = false;
-    float width       = 280.0f;   // expanded-state width in pixels
-    bool  followModel = false;    // camera orbit pivot tracks the model's root bone
+    float width       = 280.0f;   // pixels, when expanded
+    bool  followModel = false;    // the camera's target follows the middle of the model's bones
 };
 
-// 3D view toggles shared by every MeshViewer session. Survives model
-// switches (user's choice of Grid/Bones is remembered).
+// Toggles of the model view, kept when another model is opened.
 struct MeshViewSettings {
     bool showGrid     = false;
     bool showBones    = false;
@@ -22,28 +21,16 @@ struct MeshViewSettings {
 
 struct GGPKExplorerUiSettings {
     AnimationPanelState animPanel{};
-    float               playbackSpeed = 10.0f;   // backend; label "1.0x" × 10
+    float               playbackSpeed = 1.0f;    // 1 = the clip's own speed
     MeshViewSettings    meshView{};
-    // Language selector for CSD stat descriptions in the PSG viewer.
-    // "English" when the .csd file's default (untagged) block should be used.
-    // Any lang name as stored in .csd ("French", "Russian", "Traditional
-    // Chinese", etc.) — the PSG viewer falls back to English if the selected
-    // language is missing a particular stat_id.
+    // Stat texts of the skill tree view (PsgViewer): a language name as the .csd files spell it
+    // ("Russian", "Traditional Chinese"); "English" is their untagged block and the fallback.
     std::string         statDescLanguage = "English";
 };
 
-// Base directory for the settings file. Pass the plugin directory (from
-// IPlugin::SetPluginDirectory). File path = `{pluginDir}/config/ui.json`.
-//
-// Returns true if file existed AND parsed successfully; false otherwise.
-// On false, `out` keeps default-constructed values.
-// pluginDir comes from Plugin::DirectoryPath() — already converted UTF-8 → wide.
-// Passing the UTF-8 std::string from Directory() through fs::path on Windows
-// would corrupt non-ASCII chars (system ANSI codepage interpretation).
-bool LoadUiSettings(const std::filesystem::path& pluginDir, GGPKExplorerUiSettings& out);
-
-// Writes settings to disk. Creates `{pluginDir}/config/` directory if missing.
-// Returns true on success.
-bool SaveUiSettings(const std::filesystem::path& pluginDir, const GGPKExplorerUiSettings& in);
+// As they are kept in config/ui.json. Reading leaves a value that is missing or of the wrong kind
+// as it is in `out`.
+nlohmann::json UiSettingsToJson(const GGPKExplorerUiSettings& in);
+void ReadUiSettings(const nlohmann::json& j, GGPKExplorerUiSettings& out);
 
 } // namespace GGPKExp

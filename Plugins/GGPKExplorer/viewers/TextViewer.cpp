@@ -1,10 +1,11 @@
 #include "TextViewer.h"
+#include "LineEnds.h"
 #pragma warning(push, 0)
 #include <TextEditor.h>
 #pragma warning(pop)
 #include <imgui.h>
 #include <algorithm>
-#include <cstring>
+#include <functional>
 #include <stdexcept>
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -29,16 +30,19 @@ TextViewer::~TextViewer() = default;
 void TextViewer::LoadData(std::vector<uint8_t> data, const std::string& path) {
     m_filename = path;
     m_error.clear();
+    m_saveError.clear();
     try {
         std::string text = DetectAndConvertEncoding(data);
 
-        // Strip embedded null bytes that can crash TextEditor
+        // Null bytes can crash TextEditor. A save writes the text without them.
         text.erase(std::remove(text.begin(), text.end(), '\0'), text.end());
+
+        m_crlf = LineEnds::UsesCrLf(text);
 
         EnsureEditor();
         m_editor->SetText(text);
         m_editor->SetReadOnlyEnabled(false);
-        m_undoIndexAtLoad = m_editor->GetUndoIndex();
+        MarkSaved({});
         m_loaded = true;
         SelectGrammar(path);
     } catch (const std::exception& e) {
@@ -55,7 +59,8 @@ void TextViewer::Clear() {
     m_loaded = false;
     m_filename.clear();
     m_error.clear();
-    m_undoIndexAtLoad = 0;
+    m_saveError.clear();
+    MarkSaved({});
     pendingNavPath.clear();
     m_notFoundPath.clear();
     m_notFoundTimer = 0.0f;
@@ -71,23 +76,27 @@ void TextViewer::Render() {
         return;
     }
 
-    // ---- Save button (only when changes exist) ----
     {
-        if (HasUnsavedChanges() && m_onSave) {
-            if (ImGui::Button("Save")) {
-                m_isSaving = true;
-                m_onSave(m_editor->GetText());
-                m_undoIndexAtLoad = m_editor->GetUndoIndex();
-                m_isSaving = false;
-            }
+        const bool unsaved = HasUnsavedChanges();
+        if (!unsaved) m_saveError.clear();   // undone: there is nothing left to save
+        if (unsaved && m_onSave) {
+            if (ImGui::Button("Save")) SaveChanges();
             ImGui::SameLine();
         }
         ImGui::TextDisabled("%s", m_filename.c_str());
+        if (!m_saveError.empty()) {
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.45f, 1.0f));
+            ImGui::TextWrapped("Not saved: %s", m_saveError.c_str());
+            ImGui::PopStyleColor();
+            // An archive opened while the game ran stays read-only until the next Load, and Load
+            // empties the editor.
+            ImGui::TextWrapped("Your changes stay in the editor until the next Load. To keep them, copy the text "
+                               "(Ctrl+A, Ctrl+C), close the game, press Load, open the file again, paste the text "
+                               "over it (Ctrl+A, Ctrl+V) and save.");
+        }
     }
 
-    // ---- Text editor (monospace font required for correct positioning) ----
-    // The host rebuilds its font atlas when the language changes, which frees every ImFont (the
-    // new ones get new FontIds): find the font again for each atlas, never keep a freed pointer.
+    // The editor and the path links below count in columns: they need a monospace font.
     {
         ImGuiIO& io = ImGui::GetIO();
         const unsigned int atlasFontId = io.Fonts->Fonts.Size > 0 ? io.Fonts->Fonts[0]->FontId : 0u;
@@ -102,13 +111,12 @@ void TextViewer::Render() {
     m_editor->Render("##TextViewer");
     if (m_monoFont) ImGui::PopFont();
 
-    // ---- Hyperlink overlay (Ctrl+Hover = underline, Ctrl+Click = navigate) ----
+    // Quoted paths are links while Ctrl is held: underlined under the mouse, opened by a click.
     {
         ImVec2 editorMin = ImGui::GetItemRectMin();
         ImVec2 editorMax = ImGui::GetItemRectMax();
         ImVec2 mousePos = ImGui::GetMousePos();
 
-        // Only process when Ctrl is held and mouse is over the editor area
         bool ctrlHeld = ImGui::GetIO().KeyCtrl;
         bool mouseInEditor = mousePos.x >= editorMin.x && mousePos.x <= editorMax.x &&
                              mousePos.y >= editorMin.y && mousePos.y <= editorMax.y;
@@ -120,11 +128,9 @@ void TextViewer::Render() {
             float textStartX = m_editor->GetTextStartX();
             int tabSize = m_editor->GetTabSize();
 
-            // Convert mouse position to text coordinates
             int hoveredLine = static_cast<int>(floorf((mousePos.y - contentOrigin.y) / lineH));
             int hoveredVisualCol = static_cast<int>(floorf((mousePos.x - contentOrigin.x - textStartX) / charW));
 
-            // Clamp to valid range
             int firstVisible = m_editor->GetFirstVisibleLine();
             int lastVisible = m_editor->GetLastVisibleLine();
             if (hoveredLine >= firstVisible && hoveredLine <= lastVisible &&
@@ -132,7 +138,7 @@ void TextViewer::Render() {
 
                 std::string lineText = m_editor->GetLineText(hoveredLine);
 
-                // Convert visual column to raw character index (tabs expand to multiple visual columns)
+                // Visual column -> byte index in the line (a tab spans several columns).
                 int hoveredRawCol = 0;
                 {
                     int vc = 0;
@@ -149,7 +155,6 @@ void TextViewer::Render() {
                 auto link = FindPathAtColumn(lineText, hoveredRawCol);
 
                 if (link) {
-                    // Convert raw startCol/endCol to visual columns for screen position
                     auto rawToVisual = [&](int rawCol) -> int {
                         int vc = 0;
                         for (int i = 0; i < rawCol && i < static_cast<int>(lineText.size()); ++i) {
@@ -163,12 +168,10 @@ void TextViewer::Render() {
                     int visualStart = rawToVisual(link->startCol);
                     int visualEnd = rawToVisual(link->endCol);
 
-                    // Compute underline screen coordinates using visual columns
                     float startX = contentOrigin.x + textStartX + visualStart * charW;
                     float endX = contentOrigin.x + textStartX + visualEnd * charW;
                     float lineY = contentOrigin.y + hoveredLine * lineH + lineH - 1.0f;
 
-                    // Clip to editor bounds
                     startX = (startX < editorMin.x) ? editorMin.x : startX;
                     endX = (endX > editorMax.x) ? editorMax.x : endX;
 
@@ -180,7 +183,6 @@ void TextViewer::Render() {
                     ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                     ImGui::SetTooltip("Navigate to %s", link->path.c_str());
 
-                    // Ctrl+Click -> set pending navigation
                     if (ImGui::IsMouseClicked(0)) {
                         pendingNavPath = link->path;
                     }
@@ -189,7 +191,7 @@ void TextViewer::Render() {
         }
     }
 
-    // ---- "File not found" toast (fades over 2 seconds) ----
+    // "File not found": shown for 2 seconds, fading in the last one.
     if (m_notFoundTimer > 0.0f) {
         float dt = ImGui::GetIO().DeltaTime;
         m_notFoundTimer -= dt;
@@ -219,42 +221,54 @@ void TextViewer::Render() {
             m_notFoundPath.clear();
         }
     }
+}
 
-    // ---- Saving spinner overlay ----
-    if (m_isSaving) {
-        ImVec2 winPos = ImGui::GetWindowPos();
-        ImVec2 winSize = ImGui::GetWindowSize();
-        ImVec2 center(winPos.x + winSize.x * 0.5f, winPos.y + winSize.y * 0.5f);
-        float radius = 20.0f;
-        float t = (float)ImGui::GetTime();
-        auto* drawList = ImGui::GetWindowDrawList();
-        drawList->AddRectFilled(winPos, ImVec2(winPos.x + winSize.x, winPos.y + winSize.y),
-            IM_COL32(0, 0, 0, 120));
-        int segments = 12;
-        for (int i = 0; i < segments; ++i) {
-            float angle = t * 5.0f + (float)i * 3.14159265f * 2.0f / (float)segments;
-            float alpha = (float)(segments - i) / (float)segments;
-            ImVec2 p(center.x + cosf(angle) * radius, center.y + sinf(angle) * radius);
-            drawList->AddCircleFilled(p, 3.0f, IM_COL32(255, 255, 255, (int)(alpha * 255)));
-        }
-        ImVec2 textSize = ImGui::CalcTextSize("Saving...");
-        drawList->AddText(ImVec2(center.x - textSize.x * 0.5f, center.y + radius + 10.0f),
-            IM_COL32(255, 255, 255, 255), "Saving...");
-    }
+void TextViewer::MarkSaved(std::string_view text) {
+    m_savedUndoIndex = m_editor ? m_editor->GetUndoIndex() : 0;
+    m_leftSavedIndex = false;
+    m_savedTextHash = m_savedUndoIndex > 0 ? std::hash<std::string_view>{}(text) : 0;
 }
 
 bool TextViewer::HasUnsavedChanges() const {
-    return m_editor && m_editor->GetUndoIndex() != m_undoIndexAtLoad;
+    if (!m_editor) return false;
+    if (m_editor->GetUndoIndex() != m_savedUndoIndex) {
+        m_leftSavedIndex = true;
+        return true;
+    }
+    if (m_leftSavedIndex && m_savedUndoIndex > 0) {
+        if (std::hash<std::string>{}(m_editor->GetText()) != m_savedTextHash) {
+            m_savedUndoIndex = -1;
+            return true;
+        }
+        m_leftSavedIndex = false;
+    }
+    return false;
 }
 
-std::string TextViewer::GetText() const {
-    return m_editor ? m_editor->GetText() : std::string{};
+bool TextViewer::SaveChanges() {
+    if (!m_editor || !m_onSave) return false;
+    m_saveError.clear();
+    const std::string text = m_editor->GetText();
+    if (!m_onSave(m_crlf ? LineEnds::ToCrLf(text) : text, &m_saveError)) {
+        if (m_saveError.empty()) m_saveError = "the archive refused the write.";
+        return false;
+    }
+    MarkSaved(text);
+    return true;
 }
 
 void TextViewer::ScrollToLine(int line) {
     if (!m_loaded || line < 1) return;
     m_editor->SetViewAtLine(line - 1, TextEditor::SetViewAtLineMode::Centered);
     m_editor->SetCursorPosition(line - 1, 0);
+}
+
+int TextViewer::FirstVisibleLine() const {
+    return m_loaded ? m_editor->GetFirstVisibleLine() + 1 : 1;
+}
+
+void TextViewer::ShowFromLine(int line) {
+    if (m_loaded && line > 1) m_editor->SetViewAtLine(line - 1, TextEditor::SetViewAtLineMode::FirstVisibleLine);
 }
 
 void TextViewer::ShowNotFound(const std::string& path) {
@@ -265,30 +279,26 @@ void TextViewer::ShowNotFound(const std::string& path) {
 std::optional<PathLink> TextViewer::FindPathAtColumn(const std::string& lineText, int column) {
     size_t pos = 0;
     while (pos < lineText.size()) {
-        // Find next opening quote
         size_t openQuote = lineText.find('"', pos);
         if (openQuote == std::string::npos)
             break;
 
-        // Find closing quote
         size_t closeQuote = lineText.find('"', openQuote + 1);
         if (closeQuote == std::string::npos)
             break;
 
         int startCol = static_cast<int>(openQuote);
-        int endCol = static_cast<int>(closeQuote + 1); // past closing quote
+        int endCol = static_cast<int>(closeQuote + 1);
 
-        // Check if cursor is within this quoted range
         if (column >= startCol && column < endCol) {
             std::string content = lineText.substr(openQuote + 1, closeQuote - openQuote - 1);
 
-            // Rule 1: must contain at least one '/'
+            // A path holds a '/' and ends in an extension of 1 to 10 letters or digits.
             if (content.find('/') == std::string::npos) {
                 pos = closeQuote + 1;
                 continue;
             }
 
-            // Rule 2: must end with .extension (1-10 latin chars)
             auto dotPos = content.rfind('.');
             if (dotPos == std::string::npos || dotPos == content.size() - 1) {
                 pos = closeQuote + 1;
@@ -376,10 +386,8 @@ void TextViewer::SelectGrammar(const std::string& filename) {
 std::string TextViewer::DetectAndConvertEncoding(const std::vector<uint8_t>& data) {
     if (data.empty()) return {};
 
-    // Use the shared encoding detection utility
     m_originalEncoding = GGPKExp::DetectEncoding(data.data(), data.size());
 
-    // Track whether original had a BOM
     m_originalHadBom = false;
     if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
         m_originalHadBom = true;

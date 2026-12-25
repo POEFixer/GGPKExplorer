@@ -8,8 +8,7 @@
 
 namespace GGPKExp { namespace Animation {
 
-// Axis-aligned bounding box in world space. Invalid (Valid()==false) when
-// default-constructed.
+// A box in world space; empty (Valid() == false) until a point is included.
 struct SkeletonBounds {
     float minX = std::numeric_limits<float>::infinity();
     float minY = std::numeric_limits<float>::infinity();
@@ -20,27 +19,18 @@ struct SkeletonBounds {
 
     bool Valid() const { return minX <= maxX; }
 
-    // Expand to include world-space point (wx,wy,wz).
     void Include(float wx, float wy, float wz);
 
-    // Center of the box. Only call when Valid().
+    // Of a valid box.
     void Center(float& cx, float& cy, float& cz) const {
         cx = 0.5f * (minX + maxX);
         cy = 0.5f * (minY + maxY);
         cz = 0.5f * (minZ + maxZ);
     }
-
-    // Longest axis extent (used for inflation radius).
-    float MaxExtent() const;
 };
 
-// Computes a per-frame world-space bbox from the skeleton's current
-// worldTransforms. Each bone's translation is included; the box is then
-// inflated on all axes by staticLocal.MaxExtent() * 0.5f so the center sits
-// near the visible geometry even when the model has pivot offset.
-//
-// Returns an invalid SkeletonBounds when the skeleton has no bones.
-SkeletonBounds ComputeAnimatedBounds(const Parsers::ResolvedSkeleton& sk,
-                                      const SkeletonBounds& staticLocal);
+// The box around the bones' worldTransforms. A bone at a position that is not finite or absurdly
+// far away is left out; empty when nothing is left.
+SkeletonBounds ComputeBoneBounds(const Parsers::ResolvedSkeleton& sk);
 
 }} // namespace GGPKExp::Animation

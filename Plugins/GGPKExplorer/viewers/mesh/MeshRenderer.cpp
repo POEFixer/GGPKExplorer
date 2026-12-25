@@ -1,23 +1,114 @@
 #include "MeshRenderer.h"
-#include "../MeshShaders.h"
+#include "MeshShadersBytecode.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <d3dcompiler.h>
-
-#pragma comment(lib, "d3dcompiler.lib")
 
 namespace GGPKExp {
 
-// -----------------------------------------------------------------------
-// Lifecycle
-// -----------------------------------------------------------------------
+namespace {
 
-MeshRenderer::~MeshRenderer() {
-    ReleaseResources();
-}
+// The host's pipeline state, put back when the scene is drawn. RenderScene runs on the
+// host's immediate context in the middle of its UI frame: whatever draws after it must find
+// the context as it was. Everything RenderScene sets is here, nothing else.
+class SavedPipelineState {
+public:
+    explicit SavedPipelineState(ID3D11DeviceContext* ctx) : m_ctx(ctx) {
+        ctx->OMGetRenderTargets(kTargets, m_rtv, &m_dsv);
+        ctx->OMGetBlendState(&m_blend, m_blendFactor, &m_sampleMask);
+        ctx->OMGetDepthStencilState(&m_depth, &m_stencilRef);
+        m_viewportCount = kViewports;
+        ctx->RSGetViewports(&m_viewportCount, m_viewports);
+        ctx->RSGetState(&m_raster);
+        ctx->VSGetShader(&m_vs, nullptr, nullptr);
+        ctx->GSGetShader(&m_gs, nullptr, nullptr);
+        ctx->PSGetShader(&m_ps, nullptr, nullptr);
+        ctx->VSGetConstantBuffers(0, 2, m_vsCB);
+        ctx->PSGetConstantBuffers(0, 1, &m_psCB);
+        ctx->PSGetShaderResources(0, 1, &m_texture);
+        ctx->PSGetSamplers(0, 1, &m_sampler);
+        ctx->IAGetPrimitiveTopology(&m_topology);
+        ctx->IAGetInputLayout(&m_layout);
+        ctx->IAGetVertexBuffers(0, 1, &m_vb, &m_vbStride, &m_vbOffset);
+        ctx->IAGetIndexBuffer(&m_ib, &m_ibFormat, &m_ibOffset);
+    }
+
+    ~SavedPipelineState() {
+        // The targets first: until they are back, a texture that is our target would be
+        // refused as a shader resource.
+        m_ctx->OMSetRenderTargets(kTargets, m_rtv, m_dsv);
+        m_ctx->OMSetBlendState(m_blend, m_blendFactor, m_sampleMask);
+        m_ctx->OMSetDepthStencilState(m_depth, m_stencilRef);
+        m_ctx->RSSetViewports(m_viewportCount, m_viewports);
+        m_ctx->RSSetState(m_raster);
+        m_ctx->VSSetShader(m_vs, nullptr, 0);
+        m_ctx->GSSetShader(m_gs, nullptr, 0);
+        m_ctx->PSSetShader(m_ps, nullptr, 0);
+        m_ctx->VSSetConstantBuffers(0, 2, m_vsCB);
+        m_ctx->PSSetConstantBuffers(0, 1, &m_psCB);
+        m_ctx->PSSetShaderResources(0, 1, &m_texture);
+        m_ctx->PSSetSamplers(0, 1, &m_sampler);
+        m_ctx->IASetPrimitiveTopology(m_topology);
+        m_ctx->IASetInputLayout(m_layout);
+        m_ctx->IASetVertexBuffers(0, 1, &m_vb, &m_vbStride, &m_vbOffset);
+        m_ctx->IASetIndexBuffer(m_ib, m_ibFormat, m_ibOffset);
+
+        // Every Get above added a reference.
+        const auto release = [](IUnknown* p) { if (p) p->Release(); };
+        for (auto* rtv : m_rtv) release(rtv);
+        release(m_dsv);
+        release(m_blend);
+        release(m_depth);
+        release(m_raster);
+        release(m_vs);
+        release(m_gs);
+        release(m_ps);
+        for (auto* cb : m_vsCB) release(cb);
+        release(m_psCB);
+        release(m_texture);
+        release(m_sampler);
+        release(m_layout);
+        release(m_vb);
+        release(m_ib);
+    }
+
+    SavedPipelineState(const SavedPipelineState&) = delete;
+    SavedPipelineState& operator=(const SavedPipelineState&) = delete;
+
+private:
+    static constexpr UINT kTargets   = D3D11_SIMULTANEOUS_RENDER_TARGET_COUNT;
+    static constexpr UINT kViewports = D3D11_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE;
+
+    ID3D11DeviceContext*      m_ctx;
+    ID3D11RenderTargetView*   m_rtv[kTargets] = {};
+    ID3D11DepthStencilView*   m_dsv = nullptr;
+    ID3D11BlendState*         m_blend = nullptr;
+    FLOAT                     m_blendFactor[4] = {};
+    UINT                      m_sampleMask = 0;
+    ID3D11DepthStencilState*  m_depth = nullptr;
+    UINT                      m_stencilRef = 0;
+    UINT                      m_viewportCount = 0;
+    D3D11_VIEWPORT            m_viewports[kViewports] = {};
+    ID3D11RasterizerState*    m_raster = nullptr;
+    ID3D11VertexShader*       m_vs = nullptr;
+    ID3D11GeometryShader*     m_gs = nullptr;
+    ID3D11PixelShader*        m_ps = nullptr;
+    ID3D11Buffer*             m_vsCB[2] = {};
+    ID3D11Buffer*             m_psCB = nullptr;
+    ID3D11ShaderResourceView* m_texture = nullptr;
+    ID3D11SamplerState*       m_sampler = nullptr;
+    D3D11_PRIMITIVE_TOPOLOGY  m_topology = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    ID3D11InputLayout*        m_layout = nullptr;
+    ID3D11Buffer*             m_vb = nullptr;
+    UINT                      m_vbStride = 0;
+    UINT                      m_vbOffset = 0;
+    ID3D11Buffer*             m_ib = nullptr;
+    DXGI_FORMAT               m_ibFormat = DXGI_FORMAT_UNKNOWN;
+    UINT                      m_ibOffset = 0;
+};
+
+} // anonymous namespace
 
 void MeshRenderer::ReleaseResources() {
     m_vb.Reset();
@@ -30,7 +121,9 @@ void MeshRenderer::ReleaseResources() {
     m_layout.Reset();
     m_rsSolid.Reset();
     m_rsWire.Reset();
+    m_rsWireOverlay.Reset();
     m_dss.Reset();
+    m_dssOverlay.Reset();
     m_blendOpaque.Reset();
     m_blendAlpha.Reset();
     m_sampler.Reset();
@@ -58,46 +151,20 @@ void MeshRenderer::ClearMeshBuffers() {
 
 bool MeshRenderer::Initialize(ID3D11Device* device) {
     if (!device) return false;
-    // Store device (AddRef via ComPtr)
+    // Called after every archive load: nothing to do while the device is the same.
+    if (m_shadersReady && m_device.Get() == device) return true;
+    // Another device cannot use anything made with the last one, the mesh buffers included.
+    ReleaseResources();
     m_device = device;
     device->GetImmediateContext(m_context.ReleaseAndGetAddressOf());
-    return CompileShaders();
+    return CreatePipeline();
 }
 
-// -----------------------------------------------------------------------
-// Shader compilation
-// -----------------------------------------------------------------------
+bool MeshRenderer::CreatePipeline() {
+    HRESULT hr = m_device->CreateVertexShader(MeshShaders::kMeshVS, sizeof(MeshShaders::kMeshVS),
+                                              nullptr, m_vs.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) return false;
 
-bool MeshRenderer::CompileShaders() {
-    if (!m_device || !m_context) return false;
-
-    HRESULT hr;
-    std::string error;
-
-    // --- Vertex shader ---
-    ID3DBlob* vsBlob = nullptr;
-    ID3DBlob* errBlob = nullptr;
-    hr = D3DCompile(g_meshVertexShaderSrc,
-                    strlen(g_meshVertexShaderSrc),
-                    "MeshVS", nullptr, nullptr,
-                    "main", "vs_5_0",
-                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                    &vsBlob, &errBlob);
-    if (FAILED(hr)) {
-        if (errBlob) errBlob->Release();
-        return false;
-    }
-    if (errBlob) errBlob->Release();
-
-    hr = m_device->CreateVertexShader(vsBlob->GetBufferPointer(),
-                                      vsBlob->GetBufferSize(),
-                                      nullptr, m_vs.ReleaseAndGetAddressOf());
-    if (FAILED(hr)) {
-        vsBlob->Release();
-        return false;
-    }
-
-    // --- Input layout (kVertexStride bytes per vertex) ---
     D3D11_INPUT_ELEMENT_DESC layoutDesc[5] = {};
     layoutDesc[0].SemanticName = "POSITION";
     layoutDesc[0].Format = DXGI_FORMAT_R32G32B32_FLOAT;
@@ -125,55 +192,18 @@ bool MeshRenderer::CompileShaders() {
     layoutDesc[4].InputSlotClass = D3D11_INPUT_PER_VERTEX_DATA;
 
     hr = m_device->CreateInputLayout(layoutDesc, 5,
-                                     vsBlob->GetBufferPointer(),
-                                     vsBlob->GetBufferSize(),
+                                     MeshShaders::kMeshVS, sizeof(MeshShaders::kMeshVS),
                                      m_layout.ReleaseAndGetAddressOf());
-    vsBlob->Release();
     if (FAILED(hr)) return false;
 
-    // --- Solid pixel shader ---
-    ID3DBlob* psBlob = nullptr;
-    errBlob = nullptr;
-    hr = D3DCompile(g_meshPixelShaderSrc,
-                    strlen(g_meshPixelShaderSrc),
-                    "MeshPS", nullptr, nullptr,
-                    "main", "ps_5_0",
-                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                    &psBlob, &errBlob);
-    if (FAILED(hr)) {
-        if (errBlob) errBlob->Release();
-        return false;
-    }
-    if (errBlob) errBlob->Release();
-
-    hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(),
-                                     psBlob->GetBufferSize(),
+    hr = m_device->CreatePixelShader(MeshShaders::kMeshPS, sizeof(MeshShaders::kMeshPS),
                                      nullptr, m_psSolid.ReleaseAndGetAddressOf());
-    psBlob->Release();
     if (FAILED(hr)) return false;
 
-    // --- Wireframe pixel shader ---
-    psBlob = nullptr;
-    errBlob = nullptr;
-    hr = D3DCompile(g_wirePixelShaderSrc,
-                    strlen(g_wirePixelShaderSrc),
-                    "WirePS", nullptr, nullptr,
-                    "main", "ps_5_0",
-                    D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
-                    &psBlob, &errBlob);
-    if (FAILED(hr)) {
-        if (errBlob) errBlob->Release();
-        return false;
-    }
-    if (errBlob) errBlob->Release();
-
-    hr = m_device->CreatePixelShader(psBlob->GetBufferPointer(),
-                                     psBlob->GetBufferSize(),
+    hr = m_device->CreatePixelShader(MeshShaders::kWirePS, sizeof(MeshShaders::kWirePS),
                                      nullptr, m_psWire.ReleaseAndGetAddressOf());
-    psBlob->Release();
     if (FAILED(hr)) return false;
 
-    // --- Constant buffer ---
     D3D11_BUFFER_DESC cbDesc = {};
     cbDesc.ByteWidth = sizeof(CBData);
     cbDesc.Usage = D3D11_USAGE_DYNAMIC;
@@ -182,7 +212,6 @@ bool MeshRenderer::CompileShaders() {
     hr = m_device->CreateBuffer(&cbDesc, nullptr, m_cb.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return false;
 
-    // --- Bone matrix constant buffer (kMaxSkinBones * 4x4 float, currently 256 * 64 = 16384 bytes) ---
     {
         D3D11_BUFFER_DESC boneDesc = {};
         boneDesc.ByteWidth = kMaxSkinBones * 64;
@@ -193,7 +222,6 @@ bool MeshRenderer::CompileShaders() {
         if (FAILED(hr)) return false;
     }
 
-    // --- Rasterizer states ---
     D3D11_RASTERIZER_DESC rsDesc = {};
     rsDesc.FillMode = D3D11_FILL_SOLID;
     rsDesc.CullMode = D3D11_CULL_NONE;
@@ -207,7 +235,15 @@ bool MeshRenderer::CompileShaders() {
     hr = m_device->CreateRasterizerState(&rsDesc, m_rsWire.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return false;
 
-    // --- Depth stencil state ---
+    // The wires over the solid pass (Solid+Wire) lie in the surface just drawn: pulled a
+    // little towards the camera, and drawn at equal depth too, or half of them lose to it.
+    // Measured on a wavy sheet: these values keep 94% of the wires, a steeper slope lets
+    // the ones of a surface behind shine through.
+    rsDesc.DepthBias = -16;
+    rsDesc.SlopeScaledDepthBias = -1.0f;
+    hr = m_device->CreateRasterizerState(&rsDesc, m_rsWireOverlay.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) return false;
+
     D3D11_DEPTH_STENCIL_DESC dsDesc = {};
     dsDesc.DepthEnable = TRUE;
     dsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
@@ -215,7 +251,11 @@ bool MeshRenderer::CompileShaders() {
     hr = m_device->CreateDepthStencilState(&dsDesc, m_dss.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return false;
 
-    // --- Alpha-blend state (used for transparent materials: ghosts, effects, glows) ---
+    dsDesc.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ZERO;
+    dsDesc.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+    hr = m_device->CreateDepthStencilState(&dsDesc, m_dssOverlay.ReleaseAndGetAddressOf());
+    if (FAILED(hr)) return false;
+
     D3D11_BLEND_DESC blendDesc = {};
     blendDesc.RenderTarget[0].BlendEnable = TRUE;
     blendDesc.RenderTarget[0].SrcBlend  = D3D11_BLEND_SRC_ALPHA;
@@ -228,7 +268,6 @@ bool MeshRenderer::CompileShaders() {
     hr = m_device->CreateBlendState(&blendDesc, m_blendAlpha.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return false;
 
-    // --- Opaque state (BlendEnable=FALSE, simple replace) ---
     D3D11_BLEND_DESC opaqueDesc = {};
     opaqueDesc.RenderTarget[0].BlendEnable    = FALSE;
     opaqueDesc.RenderTarget[0].SrcBlend       = D3D11_BLEND_ONE;
@@ -241,7 +280,6 @@ bool MeshRenderer::CompileShaders() {
     hr = m_device->CreateBlendState(&opaqueDesc, m_blendOpaque.ReleaseAndGetAddressOf());
     if (FAILED(hr)) return false;
 
-    // --- Texture sampler ---
     D3D11_SAMPLER_DESC sampDesc = {};
     sampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
     sampDesc.AddressU = D3D11_TEXTURE_ADDRESS_WRAP;
@@ -254,10 +292,6 @@ bool MeshRenderer::CompileShaders() {
     m_shadersReady = true;
     return true;
 }
-
-// -----------------------------------------------------------------------
-// Render target management
-// -----------------------------------------------------------------------
 
 bool MeshRenderer::CreateRenderTarget(int w, int h) {
     if (w <= 0 || h <= 0 || !m_device) return false;
@@ -310,10 +344,6 @@ bool MeshRenderer::CreateRenderTarget(int w, int h) {
     return true;
 }
 
-// -----------------------------------------------------------------------
-// Mesh buffer creation
-// -----------------------------------------------------------------------
-
 static float HalfToFloat(uint16_t h) {
     uint32_t sign = (h >> 15) & 1;
     uint32_t exp  = (h >> 10) & 0x1F;
@@ -339,11 +369,10 @@ static float HalfToFloat(uint16_t h) {
 bool MeshRenderer::CreateMeshBuffers(const Parsers::SmdMesh& mesh, std::string& error) {
     if (!m_device || mesh.vertices.empty()) return false;
 
-    // Release old buffers
     m_vb.Reset();
     m_ib.Reset();
 
-    // Build interleaved vertex data: kVertexStride (40) bytes per vertex
+    // kVertexStride bytes per vertex, in the order of the input layout.
     std::vector<float> vertexData;
     vertexData.reserve(mesh.vertices.size() * (kVertexStride / sizeof(float)));
     constexpr float kMaxCoord = 1e6f;
@@ -434,61 +463,35 @@ bool MeshRenderer::CreateMeshBuffers(const Parsers::SmdMesh& mesh, std::string& 
     return true;
 }
 
-// -----------------------------------------------------------------------
-// Scene rendering (offscreen)
-// -----------------------------------------------------------------------
-
 void MeshRenderer::RenderScene(int w, int h,
-                                MeshCamera& camera,
-                                MeshMaterial& material,
+                                const MeshCamera& camera,
+                                const MeshMaterial& material,
                                 const Parsers::SmdMesh& mesh,
                                 int renderMode,
                                 const float* skinningMatrices,
                                 std::size_t boneCount) {
     if (!m_context || !m_shadersReady) return;
 
-    // Recreate render target if size changed
     if (w != m_rtWidth || h != m_rtHeight) {
         if (!CreateRenderTarget(w, h)) return;
     }
     if (!m_rtv || !m_dsv) return;
 
-    // Skeleton-only scenes (no mesh geometry) still need the RT cleared so the
-    // overlay drawlist (bones, grid) doesn't render on top of stale pixels.
-    const bool hasMesh = (m_indexCount > 0) && m_vb && m_ib;
-    if (!hasMesh) {
-        ID3D11RenderTargetView* rtv = m_rtv.Get();
-        m_context->OMSetRenderTargets(1, &rtv, m_dsv.Get());
-        float clearColor[4] = {kBgColor[0], kBgColor[1], kBgColor[2], 1.0f};
-        m_context->ClearRenderTargetView(m_rtv.Get(), clearColor);
-        m_context->ClearDepthStencilView(m_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
-        D3D11_VIEWPORT vp0 = {};
-        vp0.Width = static_cast<float>(w);
-        vp0.Height = static_cast<float>(h);
-        vp0.MinDepth = 0.0f;
-        vp0.MaxDepth = 1.0f;
-        m_context->RSSetViewports(1, &vp0);
-        return;
-    }
+    const SavedPipelineState saved(m_context.Get());
 
-    // Save existing D3D state
-    ID3D11RenderTargetView* oldRtv = nullptr;
-    ID3D11DepthStencilView* oldDsv = nullptr;
-    D3D11_VIEWPORT oldVp = {};
-    UINT numVps = 1;
-    m_context->OMGetRenderTargets(1, &oldRtv, &oldDsv);
-    m_context->RSGetViewports(&numVps, &oldVp);
-
-    // Set our render target
+    // Our target may still be bound as the texture of the UI's last draw.
+    ID3D11ShaderResourceView* noTexture = nullptr;
+    m_context->PSSetShaderResources(0, 1, &noTexture);
     ID3D11RenderTargetView* rtv = m_rtv.Get();
     m_context->OMSetRenderTargets(1, &rtv, m_dsv.Get());
 
-    // Clear
+    // A scene without a mesh (a skeleton alone) still needs the target cleared, so the
+    // overlay drawlist (bones, grid) doesn't render on top of stale pixels.
     float clearColor[4] = {kBgColor[0], kBgColor[1], kBgColor[2], 1.0f};
     m_context->ClearRenderTargetView(m_rtv.Get(), clearColor);
     m_context->ClearDepthStencilView(m_dsv.Get(), D3D11_CLEAR_DEPTH, 1.0f, 0);
+    if (m_indexCount == 0 || !m_vb || !m_ib) return;
 
-    // Viewport
     D3D11_VIEWPORT vp = {};
     vp.Width = static_cast<float>(w);
     vp.Height = static_cast<float>(h);
@@ -496,7 +499,6 @@ void MeshRenderer::RenderScene(int w, int h,
     vp.MaxDepth = 1.0f;
     m_context->RSSetViewports(1, &vp);
 
-    // Camera matrices
     float view[16], proj[16], model[16], mv[16], mvp[16];
     MeshCamera::MatIdentity(model);
     camera.BuildViewMatrix(view);
@@ -515,8 +517,6 @@ void MeshRenderer::RenderScene(int w, int h,
     float ll = std::sqrt(lx * lx + ly * ly + lz * lz);
     lx /= ll; ly /= ll; lz /= ll;
 
-    // Build CB struct on the stack — drawSubmesh uploads it per submesh with
-    // Opaque overridden by the material blend mode.
     CBData cbData = {};
     std::memcpy(cbData.MVP, mvpT, sizeof(float) * 16);
     std::memcpy(cbData.World, worldT, sizeof(float) * 16);
@@ -528,11 +528,9 @@ void MeshRenderer::RenderScene(int w, int h,
     cbData.LightDir[1] = ly;
     cbData.LightDir[2] = lz;
     cbData.LightDir[3] = 0.0f;
-    cbData.Opaque = 1.0f;  // default; overridden per submesh in drawSubmesh
-    // Skin only when an animated palette was actually provided.
+    cbData.Opaque = 1.0f;  // per submesh, in drawSubmesh
     cbData.SkinEnabled = (skinningMatrices != nullptr && boneCount > 0) ? 1.0f : 0.0f;
 
-    // Set input assembler
     m_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     m_context->IASetInputLayout(m_layout.Get());
 
@@ -542,33 +540,25 @@ void MeshRenderer::RenderScene(int w, int h,
     m_context->IASetVertexBuffers(0, 1, &vbPtr, &stride, &offset);
     m_context->IASetIndexBuffer(m_ib.Get(), m_use32BitIndices ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT, 0);
 
-    // Set shaders and constant buffers
     m_context->VSSetShader(m_vs.Get(), nullptr, 0);
+    m_context->GSSetShader(nullptr, nullptr, 0);
     ID3D11Buffer* cbPtr = m_cb.Get();
     m_context->VSSetConstantBuffers(0, 1, &cbPtr);
     m_context->PSSetConstantBuffers(0, 1, &cbPtr);
 
-    // Bone constant buffer upload.
-    //
-    // Project-wide HLSL convention is column-major (default; MVP/World are
-    // row-major on CPU and transposed on upload — see the camera matrices above).
-    // BuildSkinningPalette emits matrices in the same row-vector / row-major
-    // convention as MVP/World, so we transpose each bone matrix on upload to
-    // stay consistent with the shader's column-major interpretation.
+    // HLSL reads the matrices column-major, so every bone's is transposed, like MVP and World above.
     if (m_boneCB) {
         D3D11_MAPPED_SUBRESOURCE boneMap = {};
         if (SUCCEEDED(m_context->Map(m_boneCB.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &boneMap))) {
             float* boneData = static_cast<float*>(boneMap.pData);
 
             if (skinningMatrices != nullptr && boneCount > 0) {
-                // Animated path: transpose and copy palette, fill remainder with identity.
                 const std::size_t n = (boneCount < static_cast<std::size_t>(kMaxSkinBones))
                                         ? boneCount
                                         : static_cast<std::size_t>(kMaxSkinBones);
                 for (std::size_t i = 0; i < n; ++i) {
                     const float* src = skinningMatrices + i * 16;
                     float* dst = boneData + i * 16;
-                    // Transpose src (row-major) into dst (column-major storage).
                     for (int r = 0; r < 4; ++r) {
                         for (int c = 0; c < 4; ++c) {
                             dst[c * 4 + r] = src[r * 4 + c];
@@ -576,8 +566,7 @@ void MeshRenderer::RenderScene(int w, int h,
                     }
                 }
 
-                // Fill any unused slots with identity (defensive — shader bounds-checks
-                // by weight > 0.001 anyway, but identity avoids garbage matmuls).
+                // A damaged mesh can name a bone the skeleton does not have.
                 for (std::size_t i = n; i < static_cast<std::size_t>(kMaxSkinBones); ++i) {
                     std::memset(boneData + i * 16, 0, 64);
                     boneData[i * 16 + 0]  = 1.0f;
@@ -586,7 +575,6 @@ void MeshRenderer::RenderScene(int w, int h,
                     boneData[i * 16 + 15] = 1.0f;
                 }
             } else {
-                // Identity fallback (no skinning data provided).
                 std::memset(boneData, 0, kMaxSkinBones * 64);
                 for (int i = 0; i < kMaxSkinBones; ++i) {
                     boneData[i * 16 + 0]  = 1.0f;
@@ -602,31 +590,23 @@ void MeshRenderer::RenderScene(int w, int h,
         m_context->VSSetConstantBuffers(1, 1, &bonePtr);
     }
 
-    // Bind the texture sampler
-    if (m_sampler) {
-        ID3D11SamplerState* samp = m_sampler.Get();
-        m_context->PSSetSamplers(0, 1, &samp);
-    }
+    ID3D11SamplerState* samp = m_sampler.Get();
+    m_context->PSSetSamplers(0, 1, &samp);
 
-    m_context->OMSetDepthStencilState(m_dss.Get(), 0);
-
-    // Draw helper lambda — uploads CB + selects blend state per submesh.
     auto drawSubmesh = [&](uint32_t idxStart, uint32_t idxCount,
                            ID3D11ShaderResourceView* diffuse,
                            BlendMode blend) {
-        // Per-submesh: copy cached cbData with Opaque overridden for this blend mode.
         {
             D3D11_MAPPED_SUBRESOURCE mapped = {};
             HRESULT hrMap = m_context->Map(m_cb.Get(), 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
             if (SUCCEEDED(hrMap)) {
                 CBData* cb = static_cast<CBData*>(mapped.pData);
-                *cb = cbData;  // copy cached struct (all fixed fields)
+                *cb = cbData;
                 cb->Opaque = (blend == BlendMode::Opaque) ? 1.0f : 0.0f;
                 m_context->Unmap(m_cb.Get(), 0);
             }
         }
 
-        // Select blend state per-submesh.
         ID3D11BlendState* bs = (blend == BlendMode::Opaque)
             ? m_blendOpaque.Get() : m_blendAlpha.Get();
         float blendFactor[4] = {0, 0, 0, 0};
@@ -637,38 +617,38 @@ void MeshRenderer::RenderScene(int w, int h,
 
         if (renderMode == 0 || renderMode == 2) {
             m_context->RSSetState(m_rsSolid.Get());
+            m_context->OMSetDepthStencilState(m_dss.Get(), 0);
             m_context->PSSetShader(m_psSolid.Get(), nullptr, 0);
             m_context->DrawIndexed(idxCount, idxStart, 0);
         }
         if (renderMode == 1 || renderMode == 2) {
-            m_context->RSSetState(m_rsWire.Get());
+            const bool overlay = (renderMode == 2);
+            m_context->RSSetState(overlay ? m_rsWireOverlay.Get() : m_rsWire.Get());
+            m_context->OMSetDepthStencilState(overlay ? m_dssOverlay.Get() : m_dss.Get(), 0);
             m_context->PSSetShader(m_psWire.Get(), nullptr, 0);
             m_context->DrawIndexed(idxCount, idxStart, 0);
         }
     };
 
-    // Draw per-submesh with material textures, or all at once
-    auto& materials = material.GetMaterials();
-    if (!mesh.submeshRanges.empty() && !materials.empty()) {
-        for (size_t s = 0; s < mesh.submeshRanges.size(); ++s) {
-            auto& range = mesh.submeshRanges[s];
-            ID3D11ShaderResourceView* diffuse = nullptr;
-            BlendMode blend = BlendMode::Opaque;
-            if (s < materials.size()) {
-                if (materials[s].loaded) diffuse = materials[s].srv.Get();
-                blend = materials[s].blendMode;
+    if (!mesh.submeshRanges.empty() && !material.GetMaterials().empty()) {
+        // Transparent parts last: they show what is already drawn behind them.
+        for (const BlendMode pass : { BlendMode::Opaque, BlendMode::AlphaBlend }) {
+            for (size_t s = 0; s < mesh.submeshRanges.size();) {
+                auto range = mesh.submeshRanges[s];
+                const MaterialTex* mat = material.ForSubmesh(s);
+                // Neighbours of one material are one draw call: a model can have over 40 submeshes.
+                for (++s; s < mesh.submeshRanges.size(); ++s) {
+                    const auto& next = mesh.submeshRanges[s];
+                    if (material.ForSubmesh(s) != mat || next.indexOffset != range.indexOffset + range.indexCount) break;
+                    range.indexCount += next.indexCount;
+                }
+                if ((mat ? mat->blendMode : BlendMode::Opaque) == pass)
+                    drawSubmesh(range.indexOffset, range.indexCount, mat ? mat->srv.Get() : nullptr, pass);
             }
-            drawSubmesh(range.indexOffset, range.indexCount, diffuse, blend);
         }
     } else {
         drawSubmesh(0, m_indexCount, nullptr, BlendMode::Opaque);
     }
-
-    // Restore previous D3D state
-    m_context->OMSetRenderTargets(1, &oldRtv, oldDsv);
-    m_context->RSSetViewports(1, &oldVp);
-    if (oldRtv) oldRtv->Release();
-    if (oldDsv) oldDsv->Release();
 }
 
 } // namespace GGPKExp

@@ -1,6 +1,5 @@
 #include "Bundle.h"
 #include "BundleRecord.h"
-#include "FileRecord.h"
 #include "GGPK.h"
 #include "GGPKHost.h"
 #include <Windows.h>
@@ -15,12 +14,9 @@
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 namespace GGPK {
-
-// ============================================================================
-// Paths and Win32 read-only files
-// ============================================================================
 
 std::filesystem::path Utf8Path(const std::string& utf8) {
     if (utf8.empty())
@@ -96,38 +92,43 @@ HANDLE ReadEvent() {
 ReadOnlyFile::~ReadOnlyFile() { Close(); }
 
 ReadOnlyFile::ReadOnlyFile(ReadOnlyFile&& other) noexcept
-    : m_handle(other.m_handle), m_size(other.m_size), m_lastWrite(other.m_lastWrite) {
-    other.m_handle = nullptr;
-    other.m_size = 0;
-    other.m_lastWrite = 0;
-}
+    : m_handle(std::exchange(other.m_handle, nullptr))
+    , m_identity(std::exchange(other.m_identity, {})) {}
 
 ReadOnlyFile& ReadOnlyFile::operator=(ReadOnlyFile&& other) noexcept {
     if (this != &other) {
         Close();
-        m_handle = other.m_handle;
-        m_size = other.m_size;
-        m_lastWrite = other.m_lastWrite;
-        other.m_handle = nullptr;
-        other.m_size = 0;
-        other.m_lastWrite = 0;
+        m_handle = std::exchange(other.m_handle, nullptr);
+        m_identity = std::exchange(other.m_identity, {});
     }
     return *this;
 }
 
 namespace {
 
-// Size, last-write time and whether the file still has a name, from the handle itself (one
-// call: about 2 us on the overlapped handle, two GetFileInformationByHandleEx cost more).
-bool QueryIdentity(HANDLE h, int64_t& size, int64_t& lastWrite, bool& named) {
+// The file behind a handle, its size, its last-write time and whether it still has a name,
+// from the handle itself (one call: about 2 us on the overlapped handle, two
+// GetFileInformationByHandleEx calls cost more).
+bool QueryIdentity(HANDLE h, FileIdentity& id, bool& named) {
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(h, &info))
         return false;
-    size = static_cast<int64_t>((static_cast<uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow);
-    lastWrite = static_cast<int64_t>((static_cast<uint64_t>(info.ftLastWriteTime.dwHighDateTime) << 32)
-                                     | info.ftLastWriteTime.dwLowDateTime);
-    named = info.nNumberOfLinks > 0;   // 0 once deleted (POSIX delete: the name is free again)
+    auto join = [](DWORD high, DWORD low) { return (static_cast<uint64_t>(high) << 32) | low; };
+    id.volume = info.dwVolumeSerialNumber;
+    id.index = join(info.nFileIndexHigh, info.nFileIndexLow);
+    id.size = static_cast<int64_t>(join(info.nFileSizeHigh, info.nFileSizeLow));
+    id.lastWrite = static_cast<int64_t>(join(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime));
+    named = info.nNumberOfLinks > 0;   // 0 once deleted or replaced (POSIX semantics: the name is free again)
     return true;
+}
+
+// The path of an open for the messages "<what>: <path> (<reason>)".
+std::filesystem::path PathFor(const std::string& utf8Path, const char* what) {
+    try {
+        return Utf8Path(utf8Path);
+    } catch (const std::exception& ex) {
+        throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + ex.what() + ")");
+    }
 }
 
 } // namespace
@@ -135,39 +136,27 @@ bool QueryIdentity(HANDLE h, int64_t& size, int64_t& lastWrite, bool& named) {
 bool ReadOnlyFile::Unchanged() const {
     if (!m_handle)
         return false;
-    int64_t size = 0, lastWrite = 0;
+    FileIdentity now;
     bool named = false;
-    return QueryIdentity(static_cast<HANDLE>(m_handle), size, lastWrite, named)
-        && named && size == m_size && lastWrite == m_lastWrite;
+    return QueryIdentity(static_cast<HANDLE>(m_handle), now, named)
+        && named && now.size == m_identity.size && now.lastWrite == m_identity.lastWrite;
 }
 
 ReadOnlyFile ReadOnlyFile::Open(const std::string& utf8Path, const char* what) {
-    std::filesystem::path wide;
-    try {
-        wide = Utf8Path(utf8Path);
-    } catch (const std::exception& ex) {
-        throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + ex.what() + ")");
-    }
+    const std::filesystem::path wide = PathFor(utf8Path, what);
+    ReadOnlyFile file;
     const HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ,
                                  FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD error = GetLastError();
-        throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + DescribeWin32Error(error) + ")");
-    }
-    // Taken before anything is read, so a change made after this point is always seen by
-    // Unchanged().
-    int64_t size = 0, lastWrite = 0;
+    if (h != INVALID_HANDLE_VALUE)
+        file.m_handle = h;
+    // The identity is taken before anything is read, so a change made after this point is
+    // always seen by Unchanged().
     bool named = false;
-    if (!QueryIdentity(h, size, lastWrite, named)) {
+    if (h == INVALID_HANDLE_VALUE || !QueryIdentity(h, file.m_identity, named)) {
         const DWORD error = GetLastError();
-        CloseHandle(h);
         throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + DescribeWin32Error(error) + ")");
     }
-    ReadOnlyFile file;
-    file.m_handle = h;
-    file.m_size = size;
-    file.m_lastWrite = lastWrite;
     return file;
 }
 
@@ -215,16 +204,167 @@ void ReadOnlyFile::Close() {
         CloseHandle(static_cast<HANDLE>(m_handle));
         m_handle = nullptr;
     }
-    m_size = 0;
-    m_lastWrite = 0;
+    m_identity = {};
 }
 
-// ============================================================================
-// Error descriptions
-// ============================================================================
+WritableFile::WritableFile(WritableFile&& other) noexcept
+    : m_handle(std::exchange(other.m_handle, nullptr)), m_path(std::move(other.m_path)) {}
+
+WritableFile& WritableFile::operator=(WritableFile&& other) noexcept {
+    if (this != &other) {
+        Close();
+        m_handle = std::exchange(other.m_handle, nullptr);
+        m_path = std::move(other.m_path);
+    }
+    return *this;
+}
+
+WritableFile WritableFile::Create(const std::string& utf8Path, const char* what) {
+    const std::filesystem::path wide = PathFor(utf8Path, what);
+    WritableFile file;
+    file.m_path = utf8Path;
+    const HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                 CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + DescribeWriteError(utf8Path, GetLastError()) + ")");
+    file.m_handle = h;
+    return file;
+}
+
+WritableFile WritableFile::OpenExisting(const std::string& utf8Path, const char* what) {
+    const std::filesystem::path wide = PathFor(utf8Path, what);
+    WritableFile file;
+    file.m_path = utf8Path;
+    const HANDLE h = CreateFileW(wide.c_str(), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                 OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        throw std::runtime_error(std::string(what) + ": " + utf8Path + " (" + DescribeWin32Error(GetLastError()) + ")");
+    file.m_handle = h;
+    return file;
+}
+
+void WritableFile::Fail(const std::string& what, unsigned long error) const {
+    throw std::runtime_error(what + ": " + m_path + " (" + DescribeWriteError(m_path, error) + ")");
+}
+
+void WritableFile::WriteAt(int64_t offset, const void* data, size_t size) {
+    const auto* from = static_cast<const uint8_t*>(data);
+    size_t total = 0;
+    while (total < size) {
+        const DWORD want = static_cast<DWORD>((std::min)(size - total, static_cast<size_t>(1u << 30)));
+        const uint64_t at = static_cast<uint64_t>(offset) + total;
+        OVERLAPPED position{};
+        position.Offset = static_cast<DWORD>(at & 0xFFFFFFFFull);
+        position.OffsetHigh = static_cast<DWORD>(at >> 32);
+        DWORD written = 0;
+        const BOOL ok = WriteFile(static_cast<HANDLE>(m_handle), from + total, want, &written, &position);
+        if (!ok || written == 0)
+            Fail("Failed to write " + std::to_string(size) + " bytes at offset " + std::to_string(offset),
+                 ok ? ERROR_DISK_FULL : GetLastError());
+        total += written;
+    }
+}
+
+int64_t WritableFile::Size() const {
+    LARGE_INTEGER size{};
+    if (!GetFileSizeEx(static_cast<HANDLE>(m_handle), &size))
+        Fail("Failed to read the size of a file", GetLastError());
+    return size.QuadPart;
+}
+
+void WritableFile::Resize(int64_t size) {
+    FILE_END_OF_FILE_INFO end{};
+    end.EndOfFile.QuadPart = size;
+    if (!SetFileInformationByHandle(static_cast<HANDLE>(m_handle), FileEndOfFileInfo, &end, sizeof(end)))
+        Fail("Failed to resize a file", GetLastError());
+}
+
+void WritableFile::Flush() {
+    if (!FlushFileBuffers(static_cast<HANDLE>(m_handle)))
+        Fail("Failed to write a file to the drive", GetLastError());
+}
+
+void WritableFile::Close() {
+    if (m_handle) {
+        CloseHandle(static_cast<HANDLE>(m_handle));
+        m_handle = nullptr;
+    }
+}
+
+bool WritableFile::TryLockAgainstOtherWriters() {
+    OVERLAPPED position{};
+    position.OffsetHigh = 0x7FFFFFFF;
+    return LockFileEx(static_cast<HANDLE>(m_handle), LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                      0, 1, 0, &position) != 0;
+}
+
+FileIdentity WritableFile::Identity() const {
+    FileIdentity id;
+    bool named = false;
+    if (!QueryIdentity(static_cast<HANDLE>(m_handle), id, named))
+        Fail("Failed to identify a file", GetLastError());
+    return id;
+}
+
+std::string WhyNotReplaceable(const std::string& utf8Path) {
+    auto tryOpen = [wide = Utf8Path(utf8Path)](DWORD access) -> DWORD {
+        const HANDLE h = CreateFileW(wide.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE)
+            return GetLastError();
+        CloseHandle(h);
+        return ERROR_SUCCESS;
+    };
+    const DWORD error = tryOpen(GENERIC_READ | GENERIC_WRITE | DELETE);
+    if (error == ERROR_SUCCESS)
+        return {};
+    if (error == ERROR_SHARING_VIOLATION && tryOpen(GENERIC_READ | GENERIC_WRITE) == ERROR_SUCCESS)
+        return "another program keeps the file open and does not let it be replaced - close other archive tools, "
+               "unload the archive in GGPK Explorer and try again";
+    return DescribeWin32Error(error);
+}
+
+void ReplaceFileWith(const std::string& utf8Path, const std::string& utf8New) {
+    const std::filesystem::path target = Utf8Path(utf8Path), source = Utf8Path(utf8New);
+    constexpr int kAttempts = 30;          // a scanner that just saw the new file: up to 3 s
+    constexpr DWORD kPauseMs = 100;
+    auto targetMissing = [&target] {
+        if (GetFileAttributesW(target.c_str()) != INVALID_FILE_ATTRIBUTES)
+            return false;
+        const DWORD why = GetLastError();
+        return why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND;
+    };
+    DWORD error = ERROR_SUCCESS;
+    for (int attempt = 0; attempt < kAttempts; ++attempt) {
+        if (attempt > 0)
+            Sleep(kPauseMs);
+        // ReplaceFileW works while readers hold the old file open (they share delete) and
+        // keeps its permissions.
+        if (ReplaceFileW(target.c_str(), source.c_str(), nullptr,
+                         REPLACEFILE_IGNORE_MERGE_ERRORS | REPLACEFILE_IGNORE_ACL_ERRORS, nullptr, nullptr))
+            return;
+        error = GetLastError();
+        // For a drive that does not know ReplaceFileW, and to finish a ReplaceFileW that stopped
+        // after it had removed the old file.
+        if (MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return;
+        const bool retry = error == ERROR_SHARING_VIOLATION || error == ERROR_LOCK_VIOLATION
+            || error == ERROR_ACCESS_DENIED || error == ERROR_UNABLE_TO_REMOVE_REPLACED
+            || error == ERROR_UNABLE_TO_MOVE_REPLACEMENT || error == ERROR_UNABLE_TO_MOVE_REPLACEMENT_2
+            || error == ERROR_USER_MAPPED_FILE;
+        if (!retry && !targetMissing())
+            break;
+    }
+    if (targetMissing())   // the new file is the only one left: never delete it
+        throw std::runtime_error("The new version of " + utf8Path + " is complete but could not take its name ("
+                                 + DescribeWin32Error(error) + "). Rename " + utf8New + " to that name.");
+    DeleteFileW(source.c_str());
+    throw std::runtime_error("Failed to replace " + utf8Path + " (" + DescribeWin32Error(error)
+                             + "). The old file is unchanged.");
+}
 
 std::string DescribeLastOpenError() {
-    // Must run right after the failed open, before errno is overwritten.
     const int err = errno;
     const unsigned long oserr = _doserrno; // Win32 error captured by the CRT
     char buf[128]{};
@@ -238,69 +378,75 @@ std::string DescribeLastOpenError() {
     return msg;
 }
 
-std::string DescribeWriteError(const std::string& path) {
-    // A buffered fstream surfaces the OS error only when its internal buffer is
-    // flushed to disk, so a failed write()/flush() leaves the real reason in
-    // errno/_doserrno (set by the CRT's last _write). Read them first, then
-    // report free space on the target volume — together these distinguish the
-    // actual cause (disk full vs. a lock held by antivirus/the game vs. a device
-    // error) instead of the old blind "disk full or file locked?" guess.
-    // Must run immediately after the failed write, before errno is overwritten.
-    const int err = errno;
-    const unsigned long oserr = _doserrno; // Win32 error captured by the CRT
-    std::string msg;
-    if (oserr != 0ul) {
-        msg = "OS error " + std::to_string(oserr);
-        switch (oserr) {
-            case 112ul:   // ERROR_DISK_FULL
-            case 39ul:    // ERROR_HANDLE_DISK_FULL
-                msg += " - the drive is full"; break;
-            case 33ul:    // ERROR_LOCK_VIOLATION
-                msg += " - the file is locked (antivirus may be scanning it; add the game folder to AV exclusions)"; break;
-            case 32ul:    // ERROR_SHARING_VIOLATION
-                msg += " - the file is in use (close the game and any antivirus scanning it)"; break;
-            case 5ul:     // ERROR_ACCESS_DENIED
-                msg += " - access denied (run as administrator or check game-folder permissions)"; break;
-            default: break;
-        }
-    } else if (err != 0) {
-        char buf[128]{};
-        if (strerror_s(buf, sizeof(buf), err) == 0 && buf[0] != '\0')
-            msg = buf;
-        else
-            msg = "errno " + std::to_string(err);
+namespace {
+
+/// "<reason>; <free space on the target volume>": together they tell a full disk from a lock
+/// (antivirus, the game) and a device error.
+std::string WithFreeSpace(std::string reason, const std::string& path) {
+    std::error_code ec;
+    std::filesystem::space_info info{};
+    try {
+        info = std::filesystem::space(Utf8Path(path).parent_path(), ec);
+    } catch (...) {
+        ec = std::make_error_code(std::errc::invalid_argument);
     }
-    if (!path.empty()) {
-        std::error_code ec;
-        std::filesystem::path target;
-        try {
-            target = Utf8Path(path).parent_path();
-        } catch (...) {
-            ec = std::make_error_code(std::errc::invalid_argument);
-        }
-        const auto info = ec ? std::filesystem::space_info{} : std::filesystem::space(target, ec);
-        if (!ec) {
-            const unsigned long long freeMiB =
-                static_cast<unsigned long long>(info.available) / (1024ull * 1024ull);
-            if (!msg.empty()) msg += "; ";
-            msg += std::to_string(freeMiB) + " MiB free on target drive";
-        }
+    if (!path.empty() && !ec) {
+        if (!reason.empty()) reason += "; ";
+        reason += std::to_string(static_cast<unsigned long long>(info.available) / (1024ull * 1024ull))
+                + " MiB free on target drive";
     }
-    if (msg.empty())
-        msg = "disk full or file locked?";
+    return reason.empty() ? std::string("disk full or file locked?") : reason;
+}
+
+std::string DescribeWriteReason(unsigned long error) {
+    std::string msg = "OS error " + std::to_string(error);
+    switch (error) {
+        case ERROR_DISK_FULL:
+        case ERROR_HANDLE_DISK_FULL:
+            msg += " - the drive is full"; break;
+        case ERROR_LOCK_VIOLATION:
+            msg += " - the file is locked (antivirus may be scanning it; add the game folder to AV exclusions)"; break;
+        case ERROR_SHARING_VIOLATION:
+            msg += " - the file is in use (close the game and any antivirus scanning it)"; break;
+        case ERROR_ACCESS_DENIED:
+            msg += " - access denied (run as administrator or check game-folder permissions)"; break;
+        default: break;
+    }
     return msg;
 }
 
-// ============================================================================
-// Bundle: construction and storage
-// ============================================================================
+} // namespace
+
+std::string DescribeWriteError(const std::string& path) {
+    // An fstream learns of an OS error only when its buffer goes to the disk; the CRT's last
+    // _write then left the reason in errno/_doserrno.
+    const int err = errno;
+    const unsigned long oserr = _doserrno; // Win32 error captured by the CRT
+    std::string reason;
+    if (oserr != 0ul) {
+        reason = DescribeWriteReason(oserr);
+    } else if (err != 0) {
+        char buf[128]{};
+        if (strerror_s(buf, sizeof(buf), err) == 0 && buf[0] != '\0')
+            reason = buf;
+        else
+            reason = "errno " + std::to_string(err);
+    }
+    return WithFreeSpace(std::move(reason), path);
+}
+
+std::string DescribeWriteError(const std::string& path, unsigned long error) {
+    return WithFreeSpace(DescribeWriteReason(error), path);
+}
 
 namespace {
 
-// Bundle headers and chunk tables come straight from disk and are fully
-// untrusted: a truncated/corrupt file (or a stale custom bundle left behind by
-// an interrupted save) must fail with a clean error here — if these values
-// leak into size arithmetic they turn into wild memmoves (crash_506).
+// BundleHeader::head_size counts the head from behind its first three integers.
+constexpr int64_t kHeadSizeBase = 3 * sizeof(int32_t);
+
+// Headers and chunk tables come from the disk and are untrusted (a truncated file, a stale
+// custom bundle of an interrupted save): refused here, before they reach size arithmetic,
+// where they turn into wild memmoves (crash_506).
 void ValidateBundleHeader(const BundleHeader& h, const std::string& source) {
     const int64_t cs = h.chunk_size;
     const int64_t cc = h.chunk_count;
@@ -326,59 +472,63 @@ void ValidateTableFits(const BundleHeader& h, int64_t storageSize, const std::st
 
 } // namespace
 
+size_t BundleBytesSize(const uint8_t* data, size_t size) {
+    BundleHeader h;
+    if (size < sizeof(BundleHeader))
+        throw std::runtime_error("Bundle data too small for header");
+    std::memcpy(&h, data, sizeof(BundleHeader));
+    ValidateBundleHeader(h, "bundle data");
+    const int64_t exact = kHeadSizeBase + h.head_size + h.compressed_size;
+    if (h.head_size < 0 || h.compressed_size < 0 || exact < static_cast<int64_t>(sizeof(BundleHeader))
+        || exact > static_cast<int64_t>(size))
+        throw std::runtime_error("Truncated bundle: " + std::to_string(size) + " bytes of " + std::to_string(exact));
+    return static_cast<size_t>(exact);
+}
+
+// The complete next version of a bundle file lies beside it under its name with this ending
+// until it takes the file's place (Save). A program killed meanwhile leaves it there.
+constexpr const char* kNewVersion = ".new";
+
+void CreateBundleFile(const std::string& fullPath) {
+    std::filesystem::create_directories(Utf8Path(fullPath).parent_path());
+    // On disk at once: from its creation the file is a valid empty bundle, never 0 bytes. A
+    // record may name it with nothing else ever written into it (a zero-size
+    // FileRecord::Write leaves the write buffer empty, so Save never rewrites it) and is
+    // read from it before and after Save.
+    WritableFile file = WritableFile::Create(fullPath, "Failed to create bundle");
+    const BundleHeader empty{};
+    file.WriteAt(0, &empty, sizeof(empty));
+    file.Flush();
+}
+
+bool DeleteBundleFile(const std::string& fullPath) {
+    std::error_code ec;
+    std::filesystem::path path;
+    try {
+        path = Utf8Path(fullPath);
+        std::filesystem::remove(Utf8Path(fullPath + kNewVersion), ec);
+    } catch (...) {
+        return false;
+    }
+    if (!std::filesystem::remove(path, ec) || ec)
+        return false;
+    const auto folder = path.parent_path();
+    if (std::filesystem::is_empty(folder, ec) && !ec)
+        std::filesystem::remove(folder, ec);
+    return true;
+}
+
 Bundle::Bundle(const std::string& filePath, BundleRecord* record, OpenMode mode)
     : m_record(record)
     , m_filePath(filePath) {
-    if (mode == OpenMode::ReadOnly) {
-        // Readers never ask for write access: the handle shares read/write/delete, so the
-        // running game and its patcher are never blocked by it.
-        m_readFile = ReadOnlyFile::Open(filePath, "Failed to open bundle file");
-        m_readOnly = true;
-        LoadHeaderAndTable(m_readFile.Size(), filePath);
-        return;
-    }
-
-    // Read-write first: custom bundles (LibGGPK3/*) and _.index.bin need write
-    // access for Save(). Regular game bundles are only ever read during patching.
-    m_fileStream.open(Utf8Path(filePath), std::ios::in | std::ios::out | std::ios::binary);
-    if (!m_fileStream.is_open()) {
-        // A running game (or antivirus) holds bundle files with deny-write
-        // sharing, and read-only attributes also reject RW opens. Reading does
-        // not need write access, so fall back to read-only before failing.
-        m_readOnlyReason = DescribeLastOpenError();
-        m_fileStream.clear();
-        m_fileStream.open(Utf8Path(filePath), std::ios::in | std::ios::binary);
-        if (!m_fileStream.is_open())
-            throw std::runtime_error("Failed to open bundle file: " + filePath
-                                     + " (" + DescribeLastOpenError() + ")");
-        m_readOnly = true;
-    }
-
-    m_fileStream.seekg(0, std::ios::end);
-    const int64_t fileSize = static_cast<int64_t>(m_fileStream.tellg());
-    m_fileStream.seekg(0, std::ios::beg);
-
-    // Read header
-    m_fileStream.read(reinterpret_cast<char*>(&m_header), sizeof(BundleHeader));
-    if (m_fileStream.gcount() != sizeof(BundleHeader))
-        throw std::runtime_error("Failed to read bundle header from: " + filePath);
-
-    ValidateBundleHeader(m_header, filePath);
-    ValidateTableFits(m_header, fileSize, "Truncated bundle (chunk size table): " + filePath);
-
-    if (record)
-        record->SetUncompressedSize(m_header.uncompressed_size);
-
-    // Read compressed chunk sizes
-    m_compressedChunkSizes.resize(static_cast<size_t>(m_header.chunk_count));
-    if (m_header.chunk_count > 0) {
-        const std::streamsize tableBytes =
-            static_cast<std::streamsize>(m_header.chunk_count) * static_cast<std::streamsize>(sizeof(int32_t));
-        m_fileStream.read(reinterpret_cast<char*>(m_compressedChunkSizes.data()), tableBytes);
-        if (m_fileStream.gcount() != tableBytes)
-            throw std::runtime_error("Truncated bundle (chunk size table): " + filePath);
-    }
-    BuildChunkOffsets();
+    // A running game (or antivirus) holds bundle files with deny-write sharing, and a
+    // read-only attribute refuses writes too. Reading needs no write access: only Save does.
+    if (mode == OpenMode::ReadWrite)
+        m_readOnlyReason = WhyNotReplaceable(filePath);
+    m_readOnly = mode == OpenMode::ReadOnly || !m_readOnlyReason.empty();
+    m_readFile = ReadOnlyFile::Open(filePath, "Failed to open bundle file");
+    m_identity = m_readFile.Identity();
+    LoadHeaderAndTable(m_readFile.Size(), filePath);
 }
 
 Bundle::Bundle(std::vector<uint8_t> data, BundleRecord* record)
@@ -404,26 +554,6 @@ Bundle::Bundle(std::vector<uint8_t> data, BundleRecord* record)
                      m_memoryData.data() + sizeof(BundleHeader),
                      tableBytes);
     }
-    BuildChunkOffsets();
-}
-
-Bundle::Bundle(std::fstream stream, BundleRecord* record, std::string filePath)
-    : m_record(record)
-    , m_fileStream(std::move(stream))
-    , m_filePath(std::move(filePath)) {
-    // Empty bundle for writing
-    m_compressedChunkSizes.clear();
-    m_fileStream.seekp(0);
-    m_fileStream.write(reinterpret_cast<const char*>(&m_header), sizeof(BundleHeader));
-    if (!m_fileStream)
-        throw std::runtime_error("Failed to initialize new bundle file");
-    // On disk at once: from its creation the file is a valid empty bundle, never 0 bytes. A
-    // record may name it with nothing else ever written into it (a zero-size
-    // FileRecord::Write leaves the write buffer empty, so Save never rewrites it) and is
-    // read from it before and after Save.
-    FlushStorage();
-    [[maybe_unused]] auto pos = m_fileStream.tellp();
-    // Truncate by closing and reopening is not ideal, but we'll just track the logical end
     BuildChunkOffsets();
 }
 
@@ -468,11 +598,10 @@ void Bundle::LoadHeaderAndTable(int64_t storageSize, const std::string& source) 
 }
 
 void Bundle::BuildChunkOffsets() {
-    // Header (12 bytes for first 3 ints) + head_size + sum of compressed sizes before i.
-    // int64: the table is untrusted; a negative entry is refused when its chunk is read.
+    // int64: the table is untrusted and not checked here; DecodeChunks refuses a bad entry.
     const size_t count = m_compressedChunkSizes.size();
     m_chunkOffsets.resize(count + 1);
-    int64_t offset = static_cast<int64_t>(sizeof(int32_t) * 3) + static_cast<int64_t>(m_header.head_size);
+    int64_t offset = kHeadSizeBase + static_cast<int64_t>(m_header.head_size);
     for (size_t i = 0; i < count; ++i) {
         m_chunkOffsets[i] = offset;
         offset += m_compressedChunkSizes[i];
@@ -480,10 +609,20 @@ void Bundle::BuildChunkOffsets() {
     m_chunkOffsets[count] = offset;
 }
 
-void Bundle::CloseStorage() {
+void Bundle::ReleaseStorage() {
     m_readFile.Close();
-    if (m_readOnly && m_fileStream.is_open())
-        m_fileStream.close();   // a read-only fallback stream is never written
+    (void)TakeMemoryData();
+}
+
+std::vector<uint8_t> Bundle::TakeMemoryData() {
+    return std::exchange(m_memoryData, {});
+}
+
+bool Bundle::IsCurrentOnDisk() const {
+    const Bundle now(m_filePath, nullptr, OpenMode::ReadOnly);
+    return (m_identity == FileIdentity{} || now.m_identity == m_identity)
+        && std::memcmp(&now.m_header, &m_header, sizeof(BundleHeader)) == 0
+        && now.m_compressedChunkSizes == m_compressedChunkSizes;
 }
 
 void Bundle::ReadRaw(int64_t offset, void* buffer, size_t size) {
@@ -500,75 +639,12 @@ void Bundle::ReadRaw(int64_t offset, void* buffer, size_t size) {
         if (offset + static_cast<int64_t>(size) > m_subSize)
             throw std::runtime_error("Read past the end of the bundle in GGPK sub-stream");
         m_parent->ReadExact(m_parentBaseOffset + offset, buffer, size, "Failed to read from GGPK sub-stream");
-    } else if (m_readFile.IsOpen()) {
-        m_readFile.ReadExact(offset, buffer, size, "Failed to read from bundle file");
     } else {
-        if (!m_fileStream.is_open())
+        if (!m_readFile.IsOpen())
             throw std::runtime_error("Bundle storage is closed: " + m_filePath);
-        m_fileStream.clear();   // a failed earlier read must not poison this one
-        m_fileStream.seekg(static_cast<std::streamoff>(offset));
-        m_fileStream.read(static_cast<char*>(buffer), static_cast<std::streamsize>(size));
-        if (m_fileStream.gcount() != static_cast<std::streamsize>(size))
-            throw std::runtime_error("Failed to read from bundle file");
+        m_readFile.ReadExact(offset, buffer, size, "Failed to read from bundle file");
     }
 }
-
-void Bundle::WriteRaw(int64_t offset, const void* buffer, size_t size) {
-    if (m_readOnly && !m_isSubStream)
-        throw std::runtime_error("Bundle is read-only (file was locked when opened): " + m_filePath);
-    if (m_isSubStream)
-        throw std::runtime_error("Bundle is a read-only GGPK sub-stream and cannot be written "
-            "(its on-disk custom bundle file is missing, so it resolved from inside Content.ggpk)");
-    if (m_isMemoryBased) {
-        if (static_cast<size_t>(offset) + size > m_memoryData.size())
-            m_memoryData.resize(static_cast<size_t>(offset) + size);
-        std::memcpy(m_memoryData.data() + offset, buffer, size);
-    } else {
-        m_fileStream.seekp(static_cast<std::streamoff>(offset));
-        m_fileStream.write(static_cast<const char*>(buffer), static_cast<std::streamsize>(size));
-        // A silently failed write (disk full, antivirus, device error) leaves a
-        // partial bundle on disk while the index still gets saved afterwards —
-        // exactly the index/bundle mismatch that crashes later sessions.
-        if (!m_fileStream)
-            throw std::runtime_error("Failed to write to bundle file: "
-                + (m_filePath.empty() ? std::string("<custom bundle>") : m_filePath)
-                + " at offset " + std::to_string(offset) + " (" + std::to_string(size)
-                + " bytes): " + DescribeWriteError(m_filePath));
-    }
-}
-
-void Bundle::TruncateStorage(int64_t newSize) {
-    if (m_readOnly)
-        throw std::runtime_error("Bundle is read-only (file was locked when opened): " + m_filePath);
-    if (m_isMemoryBased) {
-        m_memoryData.resize(static_cast<size_t>(newSize));
-    } else {
-        m_fileStream.flush();
-        if (!m_filePath.empty()) {
-            m_fileStream.close();
-            std::filesystem::resize_file(Utf8Path(m_filePath),
-                                         static_cast<std::uintmax_t>(newSize));
-            m_fileStream.open(Utf8Path(m_filePath), std::ios::in | std::ios::out | std::ios::binary);
-            if (!m_fileStream.is_open())
-                throw std::runtime_error("Failed to reopen bundle file after truncation: "
-                                         + m_filePath + " (" + DescribeLastOpenError() + ")");
-        }
-    }
-}
-
-void Bundle::FlushStorage() {
-    if (!m_isMemoryBased) {
-        m_fileStream.flush();
-        if (!m_fileStream)
-            throw std::runtime_error("Failed to flush bundle file: "
-                + (m_filePath.empty() ? std::string("<custom bundle>") : m_filePath)
-                + " (" + DescribeWriteError(m_filePath) + ")");
-    }
-}
-
-// ============================================================================
-// Bundle: decoding
-// ============================================================================
 
 namespace {
 
@@ -577,7 +653,7 @@ constexpr int64_t kWindowCompressedBytes = 16ll * 1024 * 1024; // one compressed
 constexpr size_t kThreadBufferCap = 2u * 1024 * 1024;          // per-thread buffers kept up to this
 constexpr int32_t kParallelMinChunks = 8;                      // parallel decode from 2 MiB (256 KiB chunks)
 constexpr unsigned kMaxDecodeThreads = 8;
-constexpr int32_t kParallelSaveMinChunks = 4;                  // parallel compression from 4 chunks
+constexpr int32_t kParallelSaveMinChunks = 4;
 constexpr unsigned kMaxSaveThreads = 8;
 
 /// Buffers reused by every read on a thread (no allocation or zero-fill per small read).
@@ -688,8 +764,8 @@ void Bundle::DecodeChunks(int32_t first, int32_t end, uint8_t* out, bool allowPa
     Host::SetCrashStep("ggpk:oodle_decompress");
     InitDecoder(m_header);
 
-    // The chunk size table is untrusted file data — a corrupt entry must not
-    // overflow the compressed buffer (heap overwrite) below.
+    // The chunk size table is untrusted: a negative or oversized entry must not reach the
+    // buffer sizes and pointers of the windows below.
     const int32_t compressedBufferSize = Oodle::GetCompressedBufferSize();
     for (int32_t i = first; i < end; ++i) {
         const int32_t compSize = m_compressedChunkSizes[static_cast<size_t>(i)];
@@ -809,47 +885,36 @@ std::vector<uint8_t> Bundle::Read(int32_t offset, int32_t length) {
     return result;
 }
 
-// ============================================================================
-// Bundle: saving
-// ============================================================================
-
-void Bundle::Save(const uint8_t* newContent, int32_t contentSize, Oodle::CompressionLevel level) {
-    // Refuse before compressing anything: these bundles can never be written.
-    if (m_isSubStream)
-        throw std::runtime_error("Bundle is a read-only GGPK sub-stream and cannot be written "
-            "(its on-disk custom bundle file is missing, so it resolved from inside Content.ggpk)");
-    if (m_readOnly)
-        throw std::runtime_error("Bundle is read-only (file was locked when opened): " + m_filePath);
-
+BundleHeader Bundle::CompressChunks(const uint8_t* content, int32_t contentSize, Oodle::CompressionLevel level,
+                                    std::vector<int32_t>& sizes,
+                                    const std::function<void(int64_t, const uint8_t*, size_t)>& write) const {
+    BundleHeader header = m_header;
     Oodle::Settings settings;
-    settings.chunkSize = m_header.chunk_size;
-    settings.compressor = static_cast<Oodle::Compressor>(m_header.compressor);
+    settings.chunkSize = header.chunk_size;
+    settings.compressor = static_cast<Oodle::Compressor>(header.compressor);
     settings.compressionLevel = level;
     settings.enableCompressing = true;
     Oodle::Initialize(settings);
 
-    m_header.uncompressed_size = contentSize;
-    m_header.uncompressed_size_long = contentSize;
-    m_header.chunk_count = contentSize / m_header.chunk_size;
-    if (contentSize > m_header.chunk_count * m_header.chunk_size)
-        ++m_header.chunk_count;
-    m_header.head_size = m_header.chunk_count * sizeof(int32_t) + (sizeof(BundleHeader) - sizeof(int32_t) * 3);
+    header.uncompressed_size = contentSize;
+    header.uncompressed_size_long = contentSize;
+    header.chunk_count = contentSize / header.chunk_size;
+    if (contentSize > header.chunk_count * header.chunk_size)
+        ++header.chunk_count;
+    header.head_size = header.chunk_count * sizeof(int32_t) + (sizeof(BundleHeader) - sizeof(int32_t) * 3);
+    header.compressed_size = 0;
 
-    // Position after header + chunk sizes
-    int64_t dataStart = sizeof(int32_t) * 3 + static_cast<int64_t>(m_header.head_size);
-    int64_t writeOffset = dataStart;
+    int64_t writeOffset = kHeadSizeBase + static_cast<int64_t>(header.head_size);
+    sizes.assign(static_cast<size_t>(header.chunk_count), 0);
 
-    m_compressedChunkSizes.resize(static_cast<size_t>(m_header.chunk_count));
-    m_header.compressed_size = 0;
-
-    int32_t compBufSize = Oodle::GetCompressedBufferSize();
-    int32_t lastChunk = m_header.chunk_count - 1;
-    const int32_t count = m_header.chunk_count;
+    const int32_t compBufSize = Oodle::GetCompressedBufferSize();
+    const int32_t count = header.chunk_count;
+    const int32_t lastChunk = count - 1;
 
     // Chunks are independent: compress a window of them in parallel (Oodle state is per
-    // thread), then validate and write them strictly in order. The bytes written, their
-    // offsets and the failure point are exactly the serial loop's (Oodle is deterministic;
-    // gate: tools/ggpk_bundle_test save_layout).
+    // thread), then validate and write them strictly in order. The bytes, their offsets and
+    // the failure point equal those of a serial loop (Oodle is deterministic; gate:
+    // tools/ggpk_bundle_test save_layout).
     const unsigned threads = count >= kParallelSaveMinChunks ? SaveThreads(count) : 1u;
     const int32_t window = static_cast<int32_t>(threads) * 4;
     std::vector<std::vector<uint8_t>> slots(static_cast<size_t>((std::min)(window, (std::max)(count, 1))));
@@ -861,9 +926,9 @@ void Bundle::Save(const uint8_t* newContent, int32_t contentSize, Oodle::Compres
         const int32_t n = (std::min)(window, count - base);
         auto compressOne = [&](int32_t k) {
             const int32_t i = base + k;
-            const int32_t chunkInputSize = (i == lastChunk) ? m_header.GetLastChunkSize() : m_header.chunk_size;
+            const int32_t chunkInputSize = (i == lastChunk) ? header.GetLastChunkSize() : header.chunk_size;
             results[static_cast<size_t>(k)] = Oodle::Compress(
-                newContent + static_cast<int64_t>(i) * m_header.chunk_size, chunkInputSize,
+                content + static_cast<int64_t>(i) * header.chunk_size, chunkInputSize,
                 slots[static_cast<size_t>(k)].data());
         };
         if (threads > 1 && n > 1)
@@ -875,70 +940,98 @@ void Bundle::Save(const uint8_t* newContent, int32_t contentSize, Oodle::Compres
         for (int32_t k = 0; k < n; ++k) {
             const int32_t i = base + k;
             const int32_t compSize = results[static_cast<size_t>(k)];
-            // Oodle returns the compressed size, or <= 0 on failure. An unchecked
-            // negative would become a huge size_t in WriteRaw below and surface as a
-            // bogus "disk full" write error (or a heap over-read), so validate here.
+            // Oodle returns the compressed size, or <= 0 on failure.
             if (compSize <= 0 || compSize > compBufSize)
                 throw std::runtime_error("Oodle compression failed for chunk "
                     + std::to_string(i) + " (returned " + std::to_string(compSize)
                     + ", buffer size " + std::to_string(compBufSize) + ")");
 
-            m_compressedChunkSizes[static_cast<size_t>(i)] = compSize;
-            m_header.compressed_size += compSize;
-
-            WriteRaw(writeOffset, slots[static_cast<size_t>(k)].data(), static_cast<size_t>(compSize));
+            sizes[static_cast<size_t>(i)] = compSize;
+            header.compressed_size += compSize;
+            write(writeOffset, slots[static_cast<size_t>(k)].data(), static_cast<size_t>(compSize));
             writeOffset += compSize;
         }
     }
 
-    m_header.compressed_size_long = m_header.compressed_size;
+    header.compressed_size_long = header.compressed_size;
+    return header;
+}
 
-    // Write header at position 0
-    WriteRaw(0, &m_header, sizeof(BundleHeader));
-    // Write chunk sizes
-    WriteRaw(sizeof(BundleHeader), m_compressedChunkSizes.data(),
-             static_cast<size_t>(m_header.chunk_count) * sizeof(int32_t));
+void Bundle::Save(const uint8_t* newContent, int32_t contentSize, Oodle::CompressionLevel level) {
+    // Refuse before compressing anything: these bundles can never be written.
+    if (m_isSubStream)
+        throw std::runtime_error("Bundle is a read-only GGPK sub-stream and cannot be written "
+            "(its on-disk custom bundle file is missing, so it resolved from inside Content.ggpk)");
+    if (m_readOnly)
+        throw std::runtime_error("Bundle is read-only (file was locked when opened): " + m_filePath);
 
-    // Truncate to actual size
-    TruncateStorage(dataStart + m_header.compressed_size);
-    FlushStorage();
+    // The new bundle is built beside the old one: the storage and this object change only
+    // when it is complete.
+    BundleHeader header;
+    std::vector<int32_t> sizes;
+    auto headBytes = [&] {
+        std::vector<uint8_t> head(sizeof(BundleHeader) + sizes.size() * sizeof(int32_t));
+        std::memcpy(head.data(), &header, sizeof(BundleHeader));
+        if (!sizes.empty())
+            std::memcpy(head.data() + sizeof(BundleHeader), sizes.data(), sizes.size() * sizeof(int32_t));
+        return head;
+    };
+    if (m_isMemoryBased) {
+        std::vector<uint8_t> image;
+        image.reserve(static_cast<size_t>(contentSize));
+        header = CompressChunks(newContent, contentSize, level, sizes, [&](int64_t offset, const uint8_t* bytes, size_t size) {
+            if (image.empty())
+                image.resize(static_cast<size_t>(offset));   // room for the head
+            image.insert(image.end(), bytes, bytes + size);
+        });
+        const std::vector<uint8_t> head = headBytes();
+        if (image.empty())
+            image.resize(head.size());
+        std::memcpy(image.data(), head.data(), head.size());
+        m_memoryData = std::move(image);
+    } else {
+        const std::string newPath = m_filePath + kNewVersion;
+        WritableFile file = WritableFile::Create(newPath, "Failed to create the new version of a bundle file");
+        Host::SetCrashStep("ggpk:save_write");
+        try {
+            header = CompressChunks(newContent, contentSize, level, sizes, [&](int64_t offset, const uint8_t* bytes, size_t size) {
+                file.WriteAt(offset, bytes, size);
+            });
+            const std::vector<uint8_t> head = headBytes();
+            file.WriteAt(0, head.data(), head.size());
+            file.Flush();
+            file.Close();
+            Host::SetCrashStep("ggpk:save_replace");
+            // Another program may have saved the file while this one was compressing.
+            if (!IsCurrentOnDisk())
+                throw std::runtime_error("Another program changed " + m_filePath + " since it was opened. Nothing was "
+                                         "written to it.");
+        } catch (...) {
+            file.Close();
+            DeleteFileW(Utf8Path(newPath).c_str());
+            throw;
+        }
+        ReplaceFileWith(m_filePath, newPath);
+
+        const bool keepOpen = m_readFile.IsOpen();
+        m_readFile.Close();
+        m_identity = {};
+        try {
+            ReadOnlyFile saved = ReadOnlyFile::Open(m_filePath);
+            m_identity = saved.Identity();
+            if (keepOpen)
+                m_readFile = std::move(saved);
+        } catch (const std::exception& ex) {
+            // The save itself is done: only later reads of this object are refused.
+            Host::LogWarn("[GGPK] Saved, but not opened again: " + std::string(ex.what()));
+        }
+    }
+    m_header = header;
+    m_compressedChunkSizes = std::move(sizes);
     BuildChunkOffsets();
 
     if (m_record)
         m_record->SetUncompressedSize(m_header.uncompressed_size);
-}
-
-// BundleRecord::Serialize implementation (here because it needs BundleRecord definition)
-void BundleRecord::Serialize(std::vector<uint8_t>& out) const {
-    int32_t pathLen = static_cast<int32_t>(m_path.size());
-    size_t pos = out.size();
-    out.resize(pos + sizeof(int32_t) + static_cast<size_t>(pathLen) + sizeof(int32_t));
-
-    std::memcpy(out.data() + pos, &pathLen, sizeof(int32_t));
-    pos += sizeof(int32_t);
-
-    std::memcpy(out.data() + pos, m_path.data(), static_cast<size_t>(pathLen));
-    pos += static_cast<size_t>(pathLen);
-
-    std::memcpy(out.data() + pos, &m_uncompressedSize, sizeof(int32_t));
-}
-
-// FileRecord::Serialize implementation
-void FileRecord::Serialize(std::vector<uint8_t>& out) const {
-    size_t pos = out.size();
-    out.resize(pos + RECORD_LENGTH);
-
-    std::memcpy(out.data() + pos, &m_pathHash, sizeof(uint64_t));
-    pos += sizeof(uint64_t);
-
-    int32_t bundleIdx = GetBundleRecord()->GetBundleIndex();
-    std::memcpy(out.data() + pos, &bundleIdx, sizeof(int32_t));
-    pos += sizeof(int32_t);
-
-    std::memcpy(out.data() + pos, &m_offset, sizeof(int32_t));
-    pos += sizeof(int32_t);
-
-    std::memcpy(out.data() + pos, &m_size, sizeof(int32_t));
 }
 
 } // namespace GGPK

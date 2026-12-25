@@ -1,17 +1,8 @@
 #include "MeshCamera.h"
-#include <algorithm>
 
 namespace GGPKExp {
 
-// -----------------------------------------------------------------------
-// Reset / FitToBounds
-// -----------------------------------------------------------------------
-
 void MeshCamera::Reset() {
-    // Z-down orbital defaults (POE2 mesh convention — +Z toward floor,
-    // world-up = -Z).
-    // yaw=pi  -> camera on -Y side, looking toward +Y (character's front).
-    // pitch=0 -> eye-level (no tilt); screen-up corresponds to world -Z.
     m_yaw       = 3.1415927f;
     m_pitch     = 0.0f;
     m_distance  = 200.0f;
@@ -20,7 +11,6 @@ void MeshCamera::Reset() {
     m_targetZ   = 0.0f;
     m_rotating  = false;
     m_panning   = false;
-    m_lastMouse = {0, 0};
 }
 
 void MeshCamera::FitToBounds(const float bboxMin[3], const float bboxMax[3]) {
@@ -36,14 +26,9 @@ void MeshCamera::FitToBounds(const float bboxMin[3], const float bboxMax[3]) {
     if (dz > maxDim) maxDim = dz;
     if (maxDim < 1.0f) maxDim = 1.0f;
 
-    // Distance = 1.8 * maxDim keeps the model at ~70% of viewport.
+    // With the 45 degree field of view the largest side fills about 2/3 of the height.
     m_distance = maxDim * 1.8f;
 
-    // Z-down world (POE2 mesh convention — +Z toward floor, world-up = -Z).
-    // Default eye-level front view:
-    //   yaw pi  -> camera on -Y axis, looking toward +Y
-    //             (visible face is the model's +Y face — the character's front)
-    //   pitch 0 -> horizontal, no tilt; character stands upright on screen.
     m_yaw   = 3.1415927f;
     m_pitch = 0.0f;
 
@@ -51,50 +36,34 @@ void MeshCamera::FitToBounds(const float bboxMin[3], const float bboxMax[3]) {
     m_panning  = false;
 }
 
-// -----------------------------------------------------------------------
-// Input handling
-// -----------------------------------------------------------------------
+void MeshCamera::ProcessInput() {
+    const bool hovered = ImGui::IsItemHovered();
+    // MouseDelta is 0 while the mouse has no position (the host reports none over a window
+    // shown outside the game): the drag waits there instead of jumping by that "position".
+    const ImVec2 delta = ImGui::GetIO().MouseDelta;
 
-void MeshCamera::ProcessInput(ImVec2 canvasPos, ImVec2 canvasSize) {
-    (void)canvasPos; // position not needed for input — hovered check is done externally
-    (void)canvasSize;
-
-    bool hovered = ImGui::IsItemHovered();
-    ImVec2 mousePos = ImGui::GetIO().MousePos;
-
-    // Left drag = orbit rotate
     if (hovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)) {
         m_rotating = true;
-        m_lastMouse = mousePos;
-    }
-    if (m_rotating) {
+    } else if (m_rotating) {
         if (ImGui::IsMouseDown(ImGuiMouseButton_Left)) {
-            float dx = mousePos.x - m_lastMouse.x;
-            float dy = mousePos.y - m_lastMouse.y;
-            m_yaw   -= dx * 0.005f;
-            m_pitch += dy * 0.005f;
-            // No clamp, no pole-flip. Pitch is unbounded; BuildViewMatrix
-            // picks the sign of the up vector from cos(pitch) so the view
-            // stays stable when the eye crosses above/below the target.
-            m_lastMouse = mousePos;
+            // Not clamped: BuildViewMatrix turns the up vector past the poles.
+            m_yaw   -= delta.x * 0.005f;
+            m_pitch += delta.y * 0.005f;
         } else {
             m_rotating = false;
         }
     }
 
-    // Right drag or Middle drag = pan
-    bool startPan = hovered && (ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
-                                ImGui::IsMouseClicked(ImGuiMouseButton_Middle));
-    if (startPan) {
+    // Not while the left button turns the view.
+    if (hovered && (ImGui::IsMouseClicked(ImGuiMouseButton_Right) ||
+                    ImGui::IsMouseClicked(ImGuiMouseButton_Middle))) {
         m_panning = true;
-        m_lastMouse = mousePos;
-    }
-    if (m_panning) {
-        bool stillDown = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
-                         ImGui::IsMouseDown(ImGuiMouseButton_Middle);
-        if (stillDown) {
-            const float dx = mousePos.x - m_lastMouse.x;
-            const float dy = mousePos.y - m_lastMouse.y;
+    } else if (m_panning) {
+        const bool stillDown = ImGui::IsMouseDown(ImGuiMouseButton_Right) ||
+                               ImGui::IsMouseDown(ImGuiMouseButton_Middle);
+        if (!stillDown) {
+            m_panning = false;
+        } else if (!m_rotating) {
             const float panScale = m_distance * 0.0015f;
 
             const float cp = std::cos(m_pitch);
@@ -102,28 +71,19 @@ void MeshCamera::ProcessInput(ImVec2 canvasPos, ImVec2 canvasSize) {
             const float cy = std::cos(m_yaw);
             const float sy = std::sin(m_yaw);
 
-            // Z-down world (+Z toward floor, world-up = -Z). forward
-            // (eye->target) = (-sin(yaw)*cos(pitch), -cos(yaw)*cos(pitch),
-            //                   sin(pitch)). Screen-right lies in the XY
-            // plane perpendicular to forward.
-            //   right = normalize(forward x world_up_{-Z}) = (cos(yaw), -sin(yaw), 0)
-            const float rx = cy, ry = -sy, rz = 0.0f;
+            // The screen's axes in the world, with forward = eye to target =
+            // (-sin(yaw)*cos(pitch), -cos(yaw)*cos(pitch), sin(pitch)):
+            // right = forward x (0, 0, -1), normalized; up = right x forward.
+            const float rx = cy, ry = -sy;
 
-            // Screen-up in world = cross(right, forward).
-            //   = (-sin(yaw)*sin(pitch), -cos(yaw)*sin(pitch), -cos(pitch))
             const float ux = -sy * sp, uy = -cy * sp, uz = -cp;
 
-            m_targetX -= (dx * rx + dy * ux) * panScale;
-            m_targetY -= (dx * ry + dy * uy) * panScale;
-            m_targetZ -= (            dy * uz) * panScale;
-
-            m_lastMouse = mousePos;
-        } else {
-            m_panning = false;
+            m_targetX -= (delta.x * rx + delta.y * ux) * panScale;
+            m_targetY -= (delta.x * ry + delta.y * uy) * panScale;
+            m_targetZ -= (               delta.y * uz) * panScale;
         }
     }
 
-    // Scroll = zoom
     if (hovered) {
         float scroll = ImGui::GetIO().MouseWheel;
         if (scroll != 0.0f) {
@@ -136,41 +96,24 @@ void MeshCamera::ProcessInput(ImVec2 canvasPos, ImVec2 canvasSize) {
     }
 }
 
-// -----------------------------------------------------------------------
-// Position accessors
-// -----------------------------------------------------------------------
-
 void MeshCamera::GetEyePosition(float& x, float& y, float& z) const {
-    // Z-down spherical coordinates centered at (m_targetX, m_targetY, m_targetZ).
-    // POE2 mesh convention: +Z points DOWN (toward floor), characters face +Y.
-    // World-up is therefore -Z; camera elevation rotates around that axis.
-    //   yaw 0     -> eye on +Y axis (behind character, sees back)
-    //   yaw pi    -> eye on -Y axis (in front, sees face)  <- default
-    //   yaw pi/2  -> eye on +X axis (right side)
-    //   pitch 0   -> eye in horizontal plane through target
-    //   pitch +   -> eye raised along -Z (above character, looking down)
+    // yaw 0     the eye is on the +Y side and sees the model's back
+    // yaw pi    on the -Y side: the front, the default
+    // yaw pi/2  on the +X side: the model's left
+    // pitch > 0 the eye is above the target (towards -Z) and looks down
     const float cp = std::cos(m_pitch);
     const float sp = std::sin(m_pitch);
     const float cy = std::cos(m_yaw);
     const float sy = std::sin(m_yaw);
     x = m_targetX + m_distance * sy * cp;
     y = m_targetY + m_distance * cy * cp;
-    z = m_targetZ - m_distance * sp;   // -sp: pitch>0 moves eye toward -Z (world up)
+    z = m_targetZ - m_distance * sp;
 }
-
-// -----------------------------------------------------------------------
-// Matrix builders
-// -----------------------------------------------------------------------
 
 void MeshCamera::BuildViewMatrix(float* out) const {
     float eyeX, eyeY, eyeZ;
     GetEyePosition(eyeX, eyeY, eyeZ);
-    // POE2 is Z-down (+Z points toward floor), so world-up is -Z. Dynamic up
-    // vector: flips to +Z when the eye crosses the top/bottom poles
-    // (cos(pitch) changes sign). This lets pitch grow unbounded — user can
-    // orbit the model vertically 360 degrees continuously without gimbal
-    // degeneracy. A brief "upside-down world" pass happens exactly at the
-    // pole, which is the standard trade-off for unlimited orbit.
+    // Up is -Z; past a pole (cos(pitch) < 0) it turns over, so pitch can grow without end.
     const float upZ = (std::cos(m_pitch) >= 0.0f) ? -1.0f : 1.0f;
     MatLookAt(out, eyeX, eyeY, eyeZ,
               m_targetX, m_targetY, m_targetZ,
@@ -178,11 +121,15 @@ void MeshCamera::BuildViewMatrix(float* out) const {
 }
 
 void MeshCamera::BuildProjectionMatrix(float* out, float aspect) const {
-    float nearPlane = m_distance * 0.01f;
-    if (nearPlane < 0.01f) nearPlane = 0.01f;
+    const float nearPlane = NearPlane();
     float farPlane = m_distance * 100.0f;
     if (farPlane < 100.0f) farPlane = 100.0f;
     MatPerspective(out, 0.7854f, aspect, nearPlane, farPlane);
+}
+
+float MeshCamera::NearPlane() const {
+    const float nearPlane = m_distance * 0.01f;
+    return nearPlane < 0.01f ? 0.01f : nearPlane;
 }
 
 void MeshCamera::BuildVPMatrix(float* out, float aspect) const {
@@ -192,9 +139,29 @@ void MeshCamera::BuildVPMatrix(float* out, float aspect) const {
     MatMul(out, view, proj);
 }
 
-// -----------------------------------------------------------------------
-// Matrix math (row-major, no external dependency)
-// -----------------------------------------------------------------------
+bool MeshCamera::ProjectSegment(const float vp[16], float nearPlane, const float a[3], const float b[3],
+                                ImVec2& outA, ImVec2& outB) {
+    // Clip space; with this projection w is the distance in front of the eye.
+    struct Clip { float x, y, w; };
+    const auto transform = [vp](const float p[3]) {
+        return Clip{ p[0] * vp[0] + p[1] * vp[4] + p[2] * vp[8]  + vp[12],
+                     p[0] * vp[1] + p[1] * vp[5] + p[2] * vp[9]  + vp[13],
+                     p[0] * vp[3] + p[1] * vp[7] + p[2] * vp[11] + vp[15] };
+    };
+    Clip ca = transform(a), cb = transform(b);
+    if (!(ca.w >= nearPlane || cb.w >= nearPlane)) return false;
+
+    const auto cut = [nearPlane](Clip& behind, const Clip& front) {
+        const float t = (nearPlane - behind.w) / (front.w - behind.w);
+        behind = { behind.x + (front.x - behind.x) * t, behind.y + (front.y - behind.y) * t, nearPlane };
+    };
+    if (ca.w < nearPlane)      cut(ca, cb);
+    else if (cb.w < nearPlane) cut(cb, ca);
+
+    outA = ImVec2(ca.x / ca.w, ca.y / ca.w);
+    outB = ImVec2(cb.x / cb.w, cb.y / cb.w);
+    return true;
+}
 
 void MeshCamera::MatIdentity(float* m) {
     std::memset(m, 0, sizeof(float) * 16);

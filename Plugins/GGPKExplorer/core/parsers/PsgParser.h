@@ -42,12 +42,6 @@ struct PsgData {
     std::unordered_map<uint32_t, std::pair<size_t, size_t>> nodeIndex;
     uint32_t totalNodes = 0;
     uint32_t totalEdges = 0;
-
-    const PsgNode* FindNode(uint32_t hash) const {
-        auto it = nodeIndex.find(hash);
-        if (it == nodeIndex.end()) return nullptr;
-        return &groups[it->second.first].nodes[it->second.second];
-    }
 };
 
 inline constexpr float ORBIT_RADII[] = {0, 82, 162, 335, 493, 662, 846, 251, 1020, 1200};

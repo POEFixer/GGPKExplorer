@@ -62,7 +62,7 @@
       <EnableCOMDATFolding>true</EnableCOMDATFolding>
       <OptimizeReferences>true</OptimizeReferences>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>bcrypt.lib;comdlg32.lib;shell32.lib;ole32.lib;d3d11.lib;dxguid.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>bcrypt.lib;comdlg32.lib;shell32.lib;ole32.lib;d3d11.lib;dxguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Dbg|x64'">
@@ -80,7 +80,7 @@
     <Link>
       <SubSystem>Windows</SubSystem>
       <GenerateDebugInformation>true</GenerateDebugInformation>
-      <AdditionalDependencies>bcrypt.lib;comdlg32.lib;shell32.lib;ole32.lib;d3d11.lib;dxguid.lib;d3dcompiler.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>bcrypt.lib;comdlg32.lib;shell32.lib;ole32.lib;d3d11.lib;dxguid.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
   <ItemGroup>
@@ -96,6 +96,7 @@
     <ClCompile Include="ui\BookmarkManager.cpp" />
     <ClCompile Include="ui\ExtractDialog.cpp" />
     <ClCompile Include="ui\SaveAsExporter.cpp" />
+    <ClCompile Include="ui\FileDialogs.cpp" />
     <!-- Viewers -->
     <ClCompile Include="viewers\HexViewer.cpp" />
     <ClCompile Include="viewers\TextViewer.cpp" />
@@ -151,12 +152,14 @@
     <ClCompile Include="core\parsers\SmdParser.cpp" />
     <!-- Core: GGPKManager, VirtualTree, DatParser, DatSchema, Searchers -->
     <ClCompile Include="core\GGPKManager.cpp" />
+    <ClCompile Include="core\QualityTextures.cpp" />
     <ClCompile Include="core\VirtualTree.cpp" />
     <ClCompile Include="core\DatParser.cpp" />
     <ClCompile Include="core\DatSchema.cpp" />
     <ClCompile Include="core\DatExport.cpp" />
     <ClCompile Include="core\ImageExport.cpp" />
     <ClCompile Include="core\DatImporter.cpp" />
+    <ClCompile Include="core\SearchQuery.cpp" />
     <ClCompile Include="core\FileSearcher.cpp" />
     <ClCompile Include="core\ExtractJob.cpp" />
     <ClCompile Include="core\DatReferenceScan.cpp" />
@@ -272,6 +275,17 @@
     <ClInclude Include="ui\UiText.h" />
     <ClInclude Include="ui\UiTextCore.h" />
     <ClInclude Include="ui\SchemaGate.h" />
+    <ClInclude Include="ui\DialogWindow.h" />
+    <ClInclude Include="ui\FileDialogs.h" />
+    <ClInclude Include="ui\FindCursor.h" />
+    <ClInclude Include="ui\FlushGate.h" />
+    <ClInclude Include="ui\JobMessages.h" />
+    <ClInclude Include="ui\NavHistory.h" />
+    <ClInclude Include="ui\QuickMatch.h" />
+    <ClInclude Include="ui\ResultRows.h" />
+    <ClInclude Include="ui\ShellRequests.h" />
+    <ClInclude Include="ui\TreeSelection.h" />
+    <ClInclude Include="ui\UiRules.h" />
     <ClInclude Include="lang_en.generated.h" />
     <!-- Viewer headers -->
     <ClInclude Include="viewers\PropertiesViewer.h" />
@@ -285,11 +299,17 @@
     <ClInclude Include="viewers\AudioViewer.h" />
     <!-- New viewer headers (stubs) -->
     <ClInclude Include="viewers\MeshViewer.h" />
-    <ClInclude Include="viewers\MeshShaders.h" />
+    <ClInclude Include="viewers\mesh\MeshShadersBytecode.h" />
     <ClInclude Include="viewers\mesh\MeshCamera.h" />
     <ClInclude Include="viewers\mesh\MeshMaterial.h" />
     <ClInclude Include="viewers\mesh\MeshRenderer.h" />
     <ClInclude Include="viewers\IViewer.h" />
+    <ClInclude Include="viewers\CellText.h" />
+    <ClInclude Include="viewers\DatTableOrder.h" />
+    <ClInclude Include="viewers\DdsTexture.h" />
+    <ClInclude Include="viewers\FileRefPath.h" />
+    <ClInclude Include="viewers\InputTextString.h" />
+    <ClInclude Include="viewers\LineEnds.h" />
     <ClInclude Include="viewers\TerrainViewer.h" />
     <ClInclude Include="viewers\MtpViewer.h" />
     <ClInclude Include="viewers\PsgViewer.h" />
@@ -311,9 +331,11 @@
     <ClInclude Include="core\TextEncoding.h" />
     <ClInclude Include="core\AsyncTaskRunner.h" />
     <ClInclude Include="core\GGPKExplorerSettings.h" />
+    <ClInclude Include="core\SettingsFile.h" />
     <!-- Core headers -->
     <ClInclude Include="core\FileTypeDetector.h" />
     <ClInclude Include="core\GGPKManager.h" />
+    <ClInclude Include="core\QualityTextures.h" />
     <ClInclude Include="core\VirtualTree.h" />
     <ClInclude Include="core\DatParser.h" />
     <ClInclude Include="core\DatSchema.h" />

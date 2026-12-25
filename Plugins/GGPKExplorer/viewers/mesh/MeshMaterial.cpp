@@ -10,30 +10,13 @@
 
 namespace GGPKExp {
 
-// -----------------------------------------------------------------------
-// Initialize / Clear
-// -----------------------------------------------------------------------
-
 void MeshMaterial::Initialize(ID3D11Device* device) {
+    if (m_device == device && m_white) return;
     m_device = device;
-}
+    m_white.Reset();
+    if (!m_device) return;
 
-void MeshMaterial::Clear() {
-    m_texSRV.Reset();
-    m_materialTextures.clear();
-    m_hasTexture = false;
-    m_fallbackDdsPath.clear();
-}
-
-// -----------------------------------------------------------------------
-// Fallback texture (1x1 white)
-// -----------------------------------------------------------------------
-
-bool MeshMaterial::CreateFallbackTexture() {
-    if (!m_device) return false;
-
-    uint32_t whitePixel = 0xFFFFFFFF;
-
+    const uint32_t whitePixel = 0xFFFFFFFF;
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = 1;
     desc.Height = 1;
@@ -48,139 +31,161 @@ bool MeshMaterial::CreateFallbackTexture() {
     initData.pSysMem = &whitePixel;
     initData.SysMemPitch = 4;
 
-    ID3D11Texture2D* tex = nullptr;
-    HRESULT hr = m_device->CreateTexture2D(&desc, &initData, &tex);
-    if (FAILED(hr)) return false;
-
-    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Format = desc.Format;
-    srvDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-    srvDesc.Texture2D.MostDetailedMip = 0;
-    srvDesc.Texture2D.MipLevels = 1;
-
-    hr = m_device->CreateShaderResourceView(tex, &srvDesc, m_texSRV.ReleaseAndGetAddressOf());
-    tex->Release();
-
-    return SUCCEEDED(hr);
+    Microsoft::WRL::ComPtr<ID3D11Texture2D> tex;
+    if (FAILED(m_device->CreateTexture2D(&desc, &initData, tex.GetAddressOf()))) return;
+    m_device->CreateShaderResourceView(tex.Get(), nullptr, m_white.GetAddressOf());
 }
 
-// -----------------------------------------------------------------------
-// Load texture from .sm -> .mat -> .dds chain (legacy single-texture)
-// -----------------------------------------------------------------------
-
-bool MeshMaterial::LoadTextureFromSm(const std::vector<uint8_t>& smData, GGPKManager* mgr) {
-    if (!mgr || !m_device || smData.size() < 4) return false;
-
-    // Parse .sm as UTF-16LE text
-    std::string smText;
+MeshMaterial::~MeshMaterial() {
+    if (!m_reader.joinable()) return;
     {
-        size_t start = 0;
-        if (smData.size() >= 2 && smData[0] == 0xFF && smData[1] == 0xFE) start = 2;
-        for (size_t i = start; i + 1 < smData.size(); i += 2) {
-            uint16_t ch;
-            std::memcpy(&ch, smData.data() + i, 2);
-            if (ch < 128) smText += static_cast<char>(ch);
-            else smText += '?';
-        }
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_quit = true;
     }
-
-    // Find .mat file path in the .sm text
-    std::string matPath;
-    size_t pos = 0;
-    while (pos < smText.size()) {
-        auto nl = smText.find('\n', pos);
-        std::string line = (nl != std::string::npos) ? smText.substr(pos, nl - pos) : smText.substr(pos);
-        pos = (nl != std::string::npos) ? nl + 1 : smText.size();
-
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t'))
-            line.pop_back();
-
-        std::string lineLower = line;
-        std::transform(lineLower.begin(), lineLower.end(), lineLower.begin(), ::tolower);
-        auto matPos = lineLower.find(".mat");
-        if (matPos != std::string::npos) {
-            auto q1 = line.rfind('"', matPos);
-            auto q2 = line.find('"', matPos);
-            if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
-                matPath = line.substr(q1 + 1, q2 - q1 - 1);
-            }
-            if (!matPath.empty()) break;
-        }
-    }
-    if (matPath.empty()) return false;
-
-    std::string ddsPath;
-    BlendMode blend = BlendMode::Opaque;   // the legacy texture is always drawn as before
-    ID3D11ShaderResourceView* newSrv = LoadTextureFromMat(matPath, mgr, ddsPath, blend);
-    if (!newSrv) return false;
-
-    // Replace fallback white texture with the real one
-    m_texSRV.Attach(newSrv);
-    m_hasTexture = true;
-    m_fallbackDdsPath = ddsPath;
-    return true;
+    m_changed.notify_all();
+    m_reader.join();
 }
 
-// -----------------------------------------------------------------------
-// Multi-material loading
-// -----------------------------------------------------------------------
+void MeshMaterial::Clear() {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        ++m_load;
+        m_jobs.clear();
+        m_ready.clear();
+    }
+    m_unread = 0;
+    m_materials.clear();
+    m_submeshMaterial.clear();
+}
+
+const MaterialTex* MeshMaterial::ForSubmesh(size_t submesh) const {
+    return submesh < m_submeshMaterial.size() ? &m_materials[m_submeshMaterial[submesh]] : nullptr;
+}
+
+bool MeshMaterial::HasTexture() const {
+    return std::any_of(m_materials.begin(), m_materials.end(),
+                       [](const MaterialTex& m) { return m.srv != nullptr; });
+}
+
+Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> MeshMaterial::CreateTexture(
+    const std::vector<uint8_t>& dds) const {
+    // Mips above 2048 are left out: more than the view can show, and a bigger upload.
+    constexpr size_t kMaxTextureSize = 2048;
+    // Half of the color textures carry an sRGB format, half do not, with the same kind of
+    // values in both. The view is lit and shown without a gamma step: read as sRGB, the
+    // first half would come out far too dark.
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    DirectX::CreateDDSTextureFromMemoryEx(m_device, dds.data(), dds.size(), kMaxTextureSize,
+                                          D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE, 0, 0,
+                                          DirectX::DDS_LOADER_IGNORE_SRGB, nullptr, srv.GetAddressOf());
+    return srv;
+}
 
 void MeshMaterial::LoadAllMaterials(const Parsers::SmData& smData, size_t submeshCount, GGPKManager* mgr) {
-    if (!mgr || !m_device || smData.materialPaths.empty() || submeshCount == 0) {
-        m_materialTextures.clear();
-        return;
-    }
+    Clear();
+    if (!mgr || !m_device) return;
 
-    // Phase 1: load each unique .mat entry once (so repeated run-length entries
-    // don't re-read the same .mat/.dds from GGPK).
-    std::vector<MaterialTex> loaded(smData.materialPaths.size());
-    for (size_t i = 0; i < smData.materialPaths.size(); ++i) {
-        auto& mt = loaded[i];
-        mt.matPath = smData.materialPaths[i].path;
+    // Each texture is read once, however many materials share it.
+    std::deque<TextureJob> wanted;
+    m_materials.resize(smData.materialPaths.size());
+    for (size_t i = 0; i < m_materials.size(); ++i) {
+        MaterialTex& mat = m_materials[i];
+        mat.matPath = smData.materialPaths[i].path;
+        ReadMaterialFile(mgr, mat);
+        if (mat.ddsPath.empty()) continue;
 
-        std::string ddsPath;
-        BlendMode blend = BlendMode::Opaque;
-        ID3D11ShaderResourceView* srv = LoadTextureFromMat(mt.matPath, mgr, ddsPath, blend);
-        if (srv) mt.srv.Attach(srv);
-        mt.loaded = (mt.srv != nullptr);
-        if (mt.loaded) mt.ddsPath = ddsPath;
-        mt.blendMode = blend;  // captured regardless of SRV success so MeshRenderer can still
-                               // select blend state for fallback-textured submeshes.
-    }
-
-    // Phase 2: expand by run-length to fill m_materialTextures[submeshCount].
-    // Each entry applies to its submeshCount consecutive submeshes, capped at
-    // remaining. If total run-length < submeshCount (malformed or shortage),
-    // remaining submeshes get default-constructed (unloaded) MaterialTex.
-    m_materialTextures.clear();
-    m_materialTextures.reserve(submeshCount);
-    for (size_t i = 0; i < smData.materialPaths.size() && m_materialTextures.size() < submeshCount; ++i) {
-        uint32_t count = smData.materialPaths[i].submeshCount;
-        if (count == 0) count = 1;  // defensive: treat zero as "apply once"
-        size_t remaining = submeshCount - m_materialTextures.size();
-        size_t take = (std::min)(static_cast<size_t>(count), remaining);
-        for (size_t j = 0; j < take; ++j) {
-            m_materialTextures.push_back(loaded[i]);  // MaterialTex is copyable via ComPtr AddRef
+        mat.pending = true;
+        const auto first = std::find_if(wanted.begin(), wanted.end(),
+                                        [&](const TextureJob& w) { return w.path == mat.ddsPath; });
+        if (first != wanted.end()) {
+            mat.srv = m_materials[first->material].srv;
+            mat.quality = m_materials[first->material].quality;
+            continue;
+        }
+        wanted.push_back({ 0, i, mgr, mat.ddsPath });
+        if (const auto smallCopy = mgr->ReadSmallTexture(mat.ddsPath)) {
+            mat.srv = CreateTexture(smallCopy.value);
+            if (mat.srv) mat.quality = MaterialTex::Quality::Small;
         }
     }
-    // Pad with empty MaterialTex if sm provided fewer materials than submesh count.
-    while (m_materialTextures.size() < submeshCount) {
-        m_materialTextures.emplace_back();
+
+    // Each entry covers its count of consecutive submeshes; what a damaged file counts beyond
+    // the mesh is dropped.
+    m_submeshMaterial.reserve(submeshCount);
+    for (size_t i = 0; i < m_materials.size(); ++i) {
+        const size_t count = (std::max)(smData.materialPaths[i].submeshCount, 1u);
+        const size_t take = (std::min)(count, submeshCount - m_submeshMaterial.size());
+        m_submeshMaterial.insert(m_submeshMaterial.end(), take, static_cast<uint32_t>(i));
+    }
+
+    if (wanted.empty()) return;
+    m_unread = wanted.size();
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        for (TextureJob& job : wanted) job.load = m_load;
+        m_jobs = std::move(wanted);
+    }
+    if (!m_reader.joinable()) m_reader = std::thread(&MeshMaterial::ReaderLoop, this);
+    m_changed.notify_all();
+}
+
+// The reading thread. Nothing may leave it as an exception: that would end the program.
+void MeshMaterial::ReaderLoop() {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    for (;;) {
+        m_changed.wait(lock, [this] { return m_quit || (!m_jobs.empty() && m_ready.size() < kMaxWaiting); });
+        if (m_quit) return;
+        const TextureJob job = std::move(m_jobs.front());
+        m_jobs.pop_front();
+        lock.unlock();
+
+        FullTexture texture;
+        texture.material = job.material;
+        try {
+            auto r = job.mgr->ReadTexture(job.path);
+            if (r) texture.dds = std::move(r.value);
+        } catch (...) {
+            // Reported as not read, like every other failure.
+        }
+
+        lock.lock();
+        if (job.load == m_load) m_ready.push_back(std::move(texture));
     }
 }
 
-ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
-    const std::string& matPath, GGPKManager* mgr, std::string& outDdsPath,
-    BlendMode& outBlend) {
+void MeshMaterial::Update() {
+    if (m_unread == 0) return;
+    FullTexture texture;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_ready.empty()) return;
+        texture = std::move(m_ready.front());
+        m_ready.pop_front();
+    }
+    m_changed.notify_all();
+    --m_unread;
 
-    outBlend = BlendMode::Opaque;  // default: all early-exit paths inherit Opaque
+    Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
+    if (!texture.dds.empty()) srv = CreateTexture(texture.dds);
+    const std::string path = m_materials[texture.material].ddsPath;
+    for (MaterialTex& mat : m_materials) {
+        if (mat.ddsPath != path) continue;
+        mat.pending = false;
+        if (!srv) continue;   // the small copy stays
+        mat.srv = srv;
+        mat.quality = MaterialTex::Quality::Full;
+    }
+}
 
-    void* matNode = mgr->FindNodeByPath(matPath);
-    if (!matNode) return nullptr;
+// Reads the .mat: how the material blends and which texture is its diffuse one. Without a
+// readable .mat it stays opaque and untextured.
+void MeshMaterial::ReadMaterialFile(GGPKManager* mgr, MaterialTex& out) const {
+    void* matNode = mgr->FindNodeByPath(out.matPath);
+    if (!matNode) return;
 
-    auto matRes2 = mgr->ReadFile(matNode);
-    if (!matRes2 || matRes2.value.empty()) return nullptr;
-    std::vector<uint8_t> matData = std::move(matRes2.value);
+    const auto matFile = mgr->ReadFile(matNode);
+    if (!matFile || matFile.value.empty()) return;
+    const std::vector<uint8_t>& matData = matFile.value;
 
     std::string matText;
     {
@@ -192,7 +197,7 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
             if (ch < 128) matText += static_cast<char>(ch);
         }
     }
-    if (matText.empty()) return nullptr;
+    if (matText.empty()) return;
 
     std::string ddsPath;
     std::string fallbackDds;
@@ -200,25 +205,21 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
     try {
         auto matJson = nlohmann::json::parse(matText);
 
-        // Fix #3: blend-mode detection. Priority:
-        //   1) defaultgraph.overriden_blend_mode (string, authoritative but rare)
-        //   2) graphinstances[].parent keyword match
-        //   3) path heuristic fallback (effects/ghost/glow/transparentobjects)
+        // How the material blends: the .mat's own word (6% of them have one), else the shader
+        // graphs it is built from, else its path. Shipped words (24.12.2026): "Opaque", and once
+        // each "AlphaBlend" and "AlphaTestWithShadow", which leaves it to the other two signs.
         auto detectBlendMode = [&]() {
-            // 1) explicit override
             auto it = matJson.find("defaultgraph");
             if (it != matJson.end() && it->is_object()) {
                 auto ov = it->find("overriden_blend_mode");
                 if (ov != it->end() && ov->is_string()) {
                     std::string v = ov->get<std::string>();
-                    if (v == "Opaque") { outBlend = BlendMode::Opaque; return; }
+                    if (v == "Opaque") { out.blendMode = BlendMode::Opaque; return; }
                     if (v == "Alpha" || v == "AlphaBlend" || v == "Transparent")
-                        { outBlend = BlendMode::AlphaBlend; return; }
-                    if (v == "Additive") { outBlend = BlendMode::AlphaBlend; return; }
-                    // Unknown override: keep default Opaque.
+                        { out.blendMode = BlendMode::AlphaBlend; return; }
+                    if (v == "Additive") { out.blendMode = BlendMode::AlphaBlend; return; }
                 }
             }
-            // 2) parent fxgraph keywords
             auto gi = matJson.find("graphinstances");
             if (gi != matJson.end() && gi->is_array()) {
                 for (const auto& inst : *gi) {
@@ -226,27 +227,24 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
                     auto p = inst.find("parent");
                     if (p == inst.end() || !p->is_string()) continue;
                     std::string parent = p->get<std::string>();
-                    // Transparent / additive signals (stronger -> any match = AlphaBlend)
                     if (parent.find("ForceAdditive.fxgraph") != std::string::npos ||
                         parent.find("SoftAlphaParticle.fxgraph") != std::string::npos ||
                         parent.find("LuminanceAlpha.fxgraph") != std::string::npos ||
                         parent.find("DisableZWrites.fxgraph") != std::string::npos) {
-                        outBlend = BlendMode::AlphaBlend;
+                        out.blendMode = BlendMode::AlphaBlend;
                         return;
                     }
                 }
             }
-            // 3) path heuristic fallback
-            std::string pathLower = matPath;
+            std::string pathLower = out.matPath;
             std::transform(pathLower.begin(), pathLower.end(), pathLower.begin(), ::tolower);
             if (pathLower.find("/effects/") != std::string::npos ||
                 pathLower.find("_glow") != std::string::npos ||
                 pathLower.find("ghost") != std::string::npos ||
                 pathLower.find("transparentobjects") != std::string::npos) {
-                outBlend = BlendMode::AlphaBlend;
+                out.blendMode = BlendMode::AlphaBlend;
                 return;
             }
-            // Default: Opaque.
         };
         detectBlendMode();
 
@@ -258,7 +256,7 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
                         std::string pLower = p;
                         std::transform(pLower.begin(), pLower.end(), pLower.begin(), ::tolower);
                         if (pLower.size() > 4 && pLower.substr(pLower.size() - 4) == ".dds") {
-                            // Skip obvious non-diffuse DDS when picking fallback (Fix #4a).
+                            // For a .mat without a color texture: the first that is not plainly another kind.
                             bool isNonDiffuse =
                                 pLower.find("_normal") != std::string::npos ||
                                 pLower.find("_nrm")    != std::string::npos ||
@@ -269,8 +267,6 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
                                 pLower.find("_gloss")  != std::string::npos;
                             if (fallbackDds.empty() && !isNonDiffuse)
                                 fallbackDds = p;
-                            // Expanded diffuse detection (Fix #4a, 2026-04-15).
-                            // Positive markers that identify albedo/base-color DDS.
                             if (pLower.find("_colour") != std::string::npos ||
                                 pLower.find("_color") != std::string::npos ||
                                 pLower.find("_basecolour") != std::string::npos ||
@@ -290,26 +286,10 @@ ID3D11ShaderResourceView* MeshMaterial::LoadTextureFromMat(
         };
         findDds(matJson);
     } catch (...) {
-        return nullptr;
+        return;
     }
 
-    if (ddsPath.empty()) ddsPath = fallbackDds;
-    if (ddsPath.empty()) return nullptr;
-
-    void* ddsNode = mgr->FindNodeByPath(ddsPath);
-    if (!ddsNode) return nullptr;
-
-    auto ddsRes2 = mgr->ReadFile(ddsNode);
-    if (!ddsRes2 || ddsRes2.value.empty()) return nullptr;
-    std::vector<uint8_t> ddsData = std::move(ddsRes2.value);
-
-    ID3D11ShaderResourceView* srv = nullptr;
-    HRESULT hr = DirectX::CreateDDSTextureFromMemory(
-        m_device, ddsData.data(), ddsData.size(), nullptr, &srv);
-    if (FAILED(hr) || !srv) return nullptr;
-
-    outDdsPath = ddsPath;
-    return srv;
+    out.ddsPath = ddsPath.empty() ? fallbackDds : ddsPath;
 }
 
 } // namespace GGPKExp

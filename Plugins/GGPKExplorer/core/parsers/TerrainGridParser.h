@@ -8,28 +8,24 @@
 namespace GGPKExp { namespace Parsers {
 
 struct TdtData {
-    uint32_t version = 0;            // always 14 (0x0E)
+    uint32_t version = 0;            // 14
 
-    // Referenced files (from UTF-16LE string section)
-    std::string tgtPath;             // .tgt geometry file path
-    std::string tileName;            // short tile name (optional)
-    std::string groundTypePath;      // .gt ground type path (optional)
+    // From the string section
+    std::string tgtPath;             // .tgt geometry file
+    std::string tileName;            // optional
+    std::string groundTypePath;      // .gt file, optional
 
-    // Grid/tile dimensions (from data section)
-    uint32_t gridWidth = 0;          // grid dimension W
-    uint32_t gridHeight = 0;         // grid dimension H
-    uint8_t  tileWidth = 0;          // tile size in grid units (1, 3, etc.)
-    uint8_t  tileHeight = 0;         // tile size in grid units
+    // From the data section; all zero when the file is too short for it
+    uint32_t gridWidth = 0;
+    uint32_t gridHeight = 0;
+    uint8_t  tileWidth = 0;          // in grid units (1, 3, ...)
+    uint8_t  tileHeight = 0;
+    uint8_t  edgeData[14]{};         // mostly 0xFF: passable borders
+    uint32_t groundTypeRefs[4]{};    // 0xFFFFFFFF = none
 
-    // Edge data (14 bytes, mostly 0xFF for passable borders)
-    uint8_t  edgeData[14]{};
-
-    // Ground type references (4 uint32 values, 0xFFFFFFFF = none)
-    uint32_t groundTypeRefs[4]{};
-
-    // Raw data section for hex display
-    size_t   dataSectionOffset = 0;  // offset in file where data section starts
-    std::vector<uint8_t> rawData;    // full file data for hex display
+    // For the hex view
+    size_t   dataSectionOffset = 0;  // in rawData
+    std::vector<uint8_t> rawData;    // the whole file
 };
 
 Result<TdtData> ParseTdt(const uint8_t* data, size_t size);

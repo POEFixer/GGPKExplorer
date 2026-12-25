@@ -2,31 +2,23 @@
 
 namespace GGPKExp {
 
-void KeyboardShortcuts::Register(ImGuiKey key, bool ctrl, bool shift, bool alt, std::function<void()> action) {
-    m_bindings.push_back({ key, ctrl, shift, alt, std::move(action) });
+void KeyboardShortcuts::Register(ImGuiKey key, KeyChord chord, std::function<void()> action) {
+    m_bindings.push_back({ key, chord, std::move(action) });
 }
 
-void KeyboardShortcuts::ProcessInput() {
-    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows))
-        return;
+void KeyboardShortcuts::ProcessInput(bool editorFocused, bool searchDialogFocused) {
+    const bool tabFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows);
+    if (!tabFocused && !searchDialogFocused) return;
 
-    auto& io = ImGui::GetIO();
-    bool ctrlDown = io.KeyCtrl;
-    bool shiftDown = io.KeyShift;
-    bool altDown = io.KeyAlt;
-
-    for (const auto& b : m_bindings) {
-        if (b.ctrl != ctrlDown) continue;
-        if (b.shift != shiftDown) continue;
-        if (b.alt != altDown) continue;
-        if (ImGui::IsKeyPressed(b.key)) {
-            b.action();
-        }
+    // Not io.WantTextInput: the text editor sets it while it draws, and a new frame clears it.
+    const bool typing = editorFocused || ImGui::IsAnyItemActive();
+    const ImGuiIO& io = ImGui::GetIO();
+    KeyState state{ io.KeyCtrl, io.KeyShift, io.KeyAlt };
+    for (const Binding& binding : m_bindings) {
+        state.pressed = ImGui::IsKeyPressed(binding.key, false);
+        state.repeated = ImGui::IsKeyPressed(binding.key, true);
+        if (ChordFires(binding.chord, state, typing, tabFocused, searchDialogFocused)) binding.action();
     }
-}
-
-void KeyboardShortcuts::Clear() {
-    m_bindings.clear();
 }
 
 } // namespace GGPKExp

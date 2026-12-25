@@ -1,8 +1,10 @@
 #include "GGPK.h"
-#include "Bundle.h" // DescribeLastOpenError, Utf8Path
+#include "Bundle.h" // BundleHeader, BundleBytesSize
+#include "GGPKHost.h"
 #include <algorithm>
+#include <chrono>
 #include <cstring>
-#include <filesystem>
+#include <optional>
 #include <stdexcept>
 #include <Windows.h>
 #include <bcrypt.h>
@@ -13,14 +15,13 @@ namespace GGPK {
 GGPKFile::GGPKFile(const std::string& filePath, OpenMode mode)
     : m_filePath(filePath) {
     if (mode == OpenMode::ReadWrite) {
-        // Content.ggpk needs read-write access for in-place writes. When that is refused
-        // (the running game) it is still readable: open read-only and let the write
-        // methods report why.
-        m_stream.open(Utf8Path(filePath), std::ios::in | std::ios::out | std::ios::binary);
-        if (!m_stream.is_open()) {
-            m_readOnlyReason = "the read-write open was refused: " + DescribeLastOpenError();
-            m_stream.clear();
+        // When write access is refused (the running game) Content.ggpk is still readable: open
+        // it read-only and let the write methods report why.
+        try {
+            (void)WritableFile::OpenExisting(filePath, "the read-write open was refused");
+        } catch (const std::exception& ex) {
             m_readOnly = true;
+            m_readOnlyReason = ex.what();
         }
     } else {
         m_readOnly = true;
@@ -43,9 +44,7 @@ GGPKFile::GGPKFile(const std::string& filePath, OpenMode mode)
     std::memcpy(&versionInt, m_scratch.data() + 8, sizeof(int32_t));
     m_version = static_cast<uint32_t>(versionInt);
     std::memcpy(&m_rootOffset, m_scratch.data() + 12, sizeof(int64_t));
-    std::memcpy(&m_firstFreeOffset, m_scratch.data() + 20, sizeof(int64_t));
 
-    // Read root directory and build tree
     m_root = std::make_unique<GGPKTreeNode>();
     ReadDirectoryRecord(m_rootOffset, *m_root);
     ReadTree(*m_root);
@@ -54,18 +53,13 @@ GGPKFile::GGPKFile(const std::string& filePath, OpenMode mode)
     m_scratchValid = 0;
 }
 
-GGPKFile::~GGPKFile() {
-    if (m_stream.is_open())
-        m_stream.close();
-}
-
 void GGPKFile::ThrowIfReadOnly(const char* operation) const {
     if (m_readOnly)
         throw std::runtime_error(std::string(operation) + ": " + m_filePath + " is open read-only ("
                                  + m_readOnlyReason + "). Close the game and try again.");
 }
 
-int32_t GGPKFile::LoadRecord(int64_t offset, size_t needAtLeast) {
+void GGPKFile::LoadRecord(int64_t offset, size_t needAtLeast) {
     // One positional read covers the header, the name and (for small directories) the
     // entries; EnsureRecordBytes reads the rest of a long record.
     const size_t want = (std::max)(needAtLeast, static_cast<size_t>(4096));
@@ -79,7 +73,6 @@ int32_t GGPKFile::LoadRecord(int64_t offset, size_t needAtLeast) {
             m_scratchValid = 0;
         }
     }
-    return static_cast<int32_t>(m_scratchValid);
 }
 
 void GGPKFile::EnsureRecordBytes(int64_t offset, size_t size) {
@@ -109,7 +102,7 @@ GGPKRecordInfo GGPKFile::ReadRecordInfo(int64_t offset) {
 
 namespace {
 std::string DecodeName(const uint8_t* p, int32_t chars, uint32_t version) {
-    // Simplified: assume ASCII range for directory/file names (UTF-32 on v4, UTF-16LE else)
+    // Names are taken as ASCII (UTF-32 on version 4, else UTF-16LE).
     std::string name(static_cast<size_t>(chars), '\0');
     for (int32_t i = 0; i < chars; ++i) {
         if (version == 4) {
@@ -157,17 +150,13 @@ void GGPKFile::ParseDirectoryRecord(int64_t offset, GGPKTreeNode& node) {
     std::memcpy(node.hash.data(), m_scratch.data() + 16, 32);
     node.name = DecodeName(m_scratch.data() + 48, nameLength - 1, m_version);
 
+    node.entriesOffset = offset + 48 + nameBytes;
     const uint8_t* entries = m_scratch.data() + 48 + nameBytes;
     node.entries.resize(static_cast<size_t>(entryCount));
     for (int32_t i = 0; i < entryCount; ++i) {
         std::memcpy(&node.entries[static_cast<size_t>(i)].nameHash, entries + static_cast<size_t>(i) * 12, sizeof(uint32_t));
         std::memcpy(&node.entries[static_cast<size_t>(i)].offset, entries + static_cast<size_t>(i) * 12 + 4, sizeof(int64_t));
     }
-}
-
-void GGPKFile::ReadFileRecord(int64_t offset, GGPKTreeNode& node) {
-    LoadRecord(offset, 44);
-    ParseFileRecord(offset, node);
 }
 
 void GGPKFile::ParseFileRecord(int64_t offset, GGPKTreeNode& node) {
@@ -194,12 +183,14 @@ void GGPKFile::ParseFileRecord(int64_t offset, GGPKTreeNode& node) {
     std::memcpy(node.hash.data(), m_scratch.data() + 12, 32);
     node.name = DecodeName(m_scratch.data() + 44, nameLength - 1, m_version);
 
-    // Compute data offset and length
     node.dataOffset = offset + headerBytes;
     node.dataLength = length - static_cast<int32_t>(headerBytes);
 }
 
-void GGPKFile::ReadTree(GGPKTreeNode& dirNode) {
+void GGPKFile::ReadTree(GGPKTreeNode& dirNode, int depth) {
+    // The real archive is five folders deep; a damaged one may name a folder inside itself.
+    if (depth > 64)
+        throw std::runtime_error("Corrupt GGPK directory record at offset " + std::to_string(dirNode.offset));
     for (auto& entry : dirNode.entries) {
         auto info = ReadRecordInfo(entry.offset);   // one read: the record is now in m_scratch
 
@@ -207,7 +198,7 @@ void GGPKFile::ReadTree(GGPKTreeNode& dirNode) {
             auto child = std::make_unique<GGPKTreeNode>();
             ParseDirectoryRecord(entry.offset, *child);
             child->parent = &dirNode;
-            ReadTree(*child); // Recurse
+            ReadTree(*child, depth + 1);
             dirNode.children[child->name] = std::move(child);
         } else if (info.tag == RecordTag::FILE) {
             auto child = std::make_unique<GGPKTreeNode>();
@@ -215,11 +206,11 @@ void GGPKFile::ReadTree(GGPKTreeNode& dirNode) {
             child->parent = &dirNode;
             dirNode.children[child->name] = std::move(child);
         }
-        // Skip FREE records
+        // FREE and unreadable records are skipped.
     }
 }
 
-std::vector<uint8_t> GGPKFile::ReadAt(int64_t offset, int32_t size) {
+std::vector<uint8_t> GGPKFile::ReadAt(int64_t offset, int32_t size) const {
     if (size <= 0) return {};
 
     std::vector<uint8_t> buf(static_cast<size_t>(size));
@@ -235,30 +226,176 @@ void GGPKFile::ReadExact(int64_t offset, void* buffer, size_t size, const std::s
     m_readFile.ReadExact(offset, buffer, size, what);
 }
 
-std::vector<uint8_t> GGPKFile::ReadFileContent(const GGPKTreeNode* node) {
+std::vector<uint8_t> GGPKFile::ReadFileContent(const GGPKTreeNode* node) const {
     if (!node || node->isDirectory || node->dataLength <= 0)
         return {};
 
     return ReadAt(node->dataOffset, node->dataLength);
 }
 
-void GGPKFile::WriteFileContent(GGPKTreeNode* node, const uint8_t* data, int32_t size) {
+std::vector<uint8_t> GGPKFile::ReadBundleBytes(const GGPKTreeNode* node) const {
     if (!node || node->isDirectory)
-        throw std::runtime_error("Cannot write to a non-file node");
-    ThrowIfReadOnly("GGPK write");
+        throw std::runtime_error("Cannot read a bundle from a non-file node");
+    uint8_t head[sizeof(BundleHeader)];
+    if (node->dataLength < static_cast<int32_t>(sizeof(head)))
+        throw std::runtime_error("Truncated bundle in Content.ggpk: " + node->name);
+    const std::string what = "Failed to read " + node->name + " from Content.ggpk";
+    ReadExact(node->dataOffset, head, sizeof(head), what);
+    std::vector<uint8_t> bytes(BundleBytesSize(head, static_cast<size_t>(node->dataLength)));
+    ReadExact(node->dataOffset, bytes.data(), bytes.size(), what);
+    return bytes;
+}
 
-    if (size != node->dataLength)
-        throw std::runtime_error("GGPK in-place write requires same size data (got " +
-                                  std::to_string(size) + ", expected " + std::to_string(node->dataLength) + ")");
+namespace {
 
-    m_stream.seekp(static_cast<std::streamoff>(node->dataOffset));
-    m_stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+constexpr int64_t kRootField = 12;          // GGPK record: int64 offset of the root directory
+constexpr int64_t kFirstFreeField = 20;     // GGPK record: int64 offset of the first FREE record
 
-    // Compute and write SHA-256 hash for the file record (at offset + 12)
-    ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
-    WriteNodeHash(node);
+// The head of a FREE record; its next record's offset lies at kNextFree. Its length is
+// unsigned: the game's own archives chain records of more than 2 GiB.
+#pragma pack(push, 4)
+struct FreeHead {
+    uint32_t length;
+    int32_t tag;
+    int64_t next;
+};
+#pragma pack(pop)
+constexpr int64_t kFreeHeadBytes = 16;
+static_assert(sizeof(FreeHead) == kFreeHeadBytes);
+constexpr int64_t kNextFree = 8;
 
-    m_stream.flush();
+constexpr const char* kChanged = "Content.ggpk was changed by another program since it was opened. Nothing was written.";
+
+/// Position of the 8-byte offset in `parent`'s entry for the record at `childOffset`; -1 when
+/// it has none.
+int64_t EntryPosition(const GGPKTreeNode& parent, int64_t childOffset) {
+    for (size_t i = 0; i < parent.entries.size(); ++i)
+        if (parent.entries[i].offset == childOffset)
+            return parent.entriesOffset + static_cast<int64_t>(i) * 12 + static_cast<int64_t>(sizeof(uint32_t));
+    return -1;
+}
+
+/// A FREE record can give up `length` bytes when it is exactly as long or a FREE record remains.
+bool CanHold(int64_t freeLength, int64_t length) {
+    return freeLength == length || freeLength >= length + kFreeHeadBytes;
+}
+
+void WriteFreeLength(WritableFile& file, int64_t offset, int64_t length) {
+    const auto field = static_cast<uint32_t>(length);
+    file.WriteAt(offset, &field, sizeof(field));
+}
+
+} // namespace
+
+bool GGPKFile::IsNodeCurrent(const GGPKTreeNode* node) const {
+    if (!ReadOnlyFile::Open(m_filePath, "Failed to open GGPK file").Identity().SameFile(m_readFile.Identity()))
+        return false;
+    try {
+        int64_t offset = 0;
+        ReadExact(kRootField, &offset, sizeof(offset));
+        if (offset != m_rootOffset)
+            return false;
+        for (; node; node = node->parent) {
+            int32_t head[2]{};   // length, tag
+            ReadExact(node->offset, head, sizeof(head));
+            if (head[0] != node->length || head[1] != (node->isDirectory ? RecordTag::PDIR : RecordTag::FILE))
+                return false;
+            if (!node->parent)
+                return node == m_root.get();
+            const int64_t entry = EntryPosition(*node->parent, node->offset);
+            if (entry < 0)
+                return false;
+            ReadExact(entry, &offset, sizeof(offset));
+            if (offset != node->offset)
+                return false;
+        }
+    } catch (const std::exception&) {
+        // a record or entry past the end of the file: not what was read
+    }
+    return false;
+}
+
+WritableFile GGPKFile::OpenForWriting() const {
+    WritableFile file = WritableFile::OpenExisting(m_filePath, "Failed to open GGPK file for writing");
+    if (!file.Identity().SameFile(m_readFile.Identity()))
+        throw std::runtime_error(kChanged);
+    if (!file.TryLockAgainstOtherWriters())
+        throw std::runtime_error("Content.ggpk is being written right now (Smoother or GGPK Explorer). Nothing was "
+                                 "written: wait until that is done and try again.");
+    return file;
+}
+
+std::vector<GGPKFile::FreeRecord> GGPKFile::WalkFreeRecords(int64_t length, int64_t fileSize) const {
+    // The game's own archive chains about 7,000 records all over the file (seconds of seeking
+    // on a hard disk). What this library freed is at the head: the first few are always read,
+    // so that neighbours are found and joined.
+    constexpr size_t kAlways = 32;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    std::vector<FreeRecord> chain;
+    std::unordered_set<int64_t> seen;
+    bool found = false;
+    try {
+        FreeRecord record;
+        record.link = kFirstFreeField;
+        ReadExact(record.link, &record.offset, sizeof(record.offset));
+        while (record.offset != 0 && (!found || chain.size() < kAlways) && std::chrono::steady_clock::now() < deadline) {
+            FreeHead head{};
+            ReadExact(record.offset, &head, sizeof(head));
+            record.length = head.length;
+            record.next = head.next;
+            if (head.tag != RecordTag::FREE || record.length < kFreeHeadBytes
+                || record.offset + record.length > fileSize || !seen.insert(record.offset).second)
+                throw std::runtime_error("bad FREE record at offset " + std::to_string(record.offset));
+            chain.push_back(record);
+            found |= CanHold(record.length, length);
+            record.link = record.offset + kNextFree;
+            record.offset = record.next;
+        }
+    } catch (const std::exception& ex) {
+        // The records before the damage are sound; the rest of the chain is left as it is.
+        Host::LogWarn("[GGPK] The free space of Content.ggpk is only partly known: " + std::string(ex.what()));
+    }
+    return chain;
+}
+
+void GGPKFile::PushFree(WritableFile& file, std::vector<FreeRecord>& chain, int64_t offset, int64_t length) const {
+    FreeHead head{static_cast<uint32_t>(length), RecordTag::FREE, 0};
+    ReadExact(kFirstFreeField, &head.next, sizeof(head.next));
+    file.WriteAt(offset, &head, sizeof(head));
+    file.Flush();
+    file.WriteAt(kFirstFreeField, &offset, sizeof(offset));
+    if (!chain.empty())
+        chain.front().link = offset + kNextFree;
+    chain.insert(chain.begin(), FreeRecord{offset, head.next, kFirstFreeField, length});
+}
+
+void GGPKFile::UnlinkFree(WritableFile& file, std::vector<FreeRecord>& chain, size_t i) {
+    file.WriteAt(chain[i].link, &chain[i].next, sizeof(chain[i].next));
+    file.Flush();
+    if (i > 0)
+        chain[i - 1].next = chain[i].next;
+    if (i + 1 < chain.size())
+        chain[i + 1].link = chain[i].link;
+    chain.erase(chain.begin() + static_cast<std::ptrdiff_t>(i));
+}
+
+void GGPKFile::FreeSpace(WritableFile& file, std::vector<FreeRecord>& chain, int64_t offset, int64_t length) const {
+    // Joined with its neighbours: a record and what was left over beside it are one piece
+    // again, large enough for the next version.
+    auto fits = [&](const FreeRecord& r) { return r.length + length <= UINT32_MAX; };
+    const auto behind = std::find_if(chain.begin(), chain.end(), [&](const FreeRecord& r) { return r.offset == offset + length && fits(r); });
+    if (behind != chain.end()) {
+        const int64_t more = behind->length;
+        UnlinkFree(file, chain, static_cast<size_t>(behind - chain.begin()));
+        length += more;
+    }
+    const auto before = std::find_if(chain.begin(), chain.end(), [&](const FreeRecord& r) { return r.offset + r.length == offset && fits(r); });
+    if (before != chain.end()) {
+        before->length += length;
+        WriteFreeLength(file, before->offset, before->length);
+    } else {
+        PushFree(file, chain, offset, length);
+    }
 }
 
 void GGPKFile::ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32_t size,
@@ -267,136 +404,122 @@ void GGPKFile::ReplaceFileContent(GGPKTreeNode* node, const uint8_t* data, int32
         throw std::runtime_error("Cannot write to a non-file node");
     ThrowIfReadOnly("GGPK write");
 
-    std::lock_guard<std::mutex> lock(m_streamMutex);
+    std::lock_guard<std::mutex> lock(m_writeMutex);
 
-    if (size <= node->dataLength) {
-        // In-place write — data fits in existing slot
-        m_stream.seekp(static_cast<std::streamoff>(node->dataOffset));
-        m_stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
+    GGPKTreeNode* parent = parentDir ? parentDir : node->parent;
+    const int64_t entryAt = parent ? EntryPosition(*parent, node->offset) : -1;
+    if (entryAt < 0)
+        throw std::runtime_error("Content.ggpk has no directory entry for " + node->name);
 
-        // Smoother keeps the stored baseline digest; ordinary edits hash the payload.
-        if (hashMode == RecordHashMode::Recompute) {
-            ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
-            WriteNodeHash(node);
+    // The head of the new record. Smoother keeps the stored baseline digest; ordinary edits
+    // hash the payload.
+    std::array<uint8_t, 32> hash = node->hash;
+    if (hashMode == RecordHashMode::Recompute && !ComputeSHA256(data, static_cast<size_t>(size), hash.data()))
+        throw std::runtime_error("Failed to compute the SHA-256 digest of " + node->name);
+    const size_t charSize = (m_version == 4) ? sizeof(uint32_t) : sizeof(uint16_t);   // UTF-32 (v4) or UTF-16LE
+    const int32_t nameChars = static_cast<int32_t>(node->name.size()) + 1;            // with the terminator
+    std::vector<uint8_t> head(44 + static_cast<size_t>(nameChars) * charSize);
+    const int64_t recordBytes = static_cast<int64_t>(head.size()) + size;
+    if (size < 0 || recordBytes > INT32_MAX)
+        throw std::runtime_error("Too large for a GGPK record: " + node->name);
+    const int32_t length = static_cast<int32_t>(recordBytes);
+    std::memcpy(head.data(), &length, 4);
+    std::memcpy(head.data() + 4, &RecordTag::FILE, 4);
+    std::memcpy(head.data() + 8, &nameChars, 4);
+    std::memcpy(head.data() + 12, hash.data(), hash.size());
+    for (size_t i = 0; i < node->name.size(); ++i)
+        head[44 + i * charSize] = static_cast<uint8_t>(node->name[i]);
+
+    WritableFile file = OpenForWriting();
+    if (!IsNodeCurrent(node))
+        throw std::runtime_error(kChanged);
+
+    Host::SetCrashStep("ggpk:save_write");
+    const int64_t fileSize = file.Size();
+    std::vector<FreeRecord> chain = WalkFreeRecords(length, fileSize);
+    // The smallest FREE record that can hold it.
+    size_t at = chain.size();
+    for (size_t i = 0; i < chain.size(); ++i)
+        if (CanHold(chain[i].length, length) && (at == chain.size() || chain[i].length < chain[at].length))
+            at = i;
+    const bool grow = at == chain.size();
+    FreeRecord space;
+    int64_t rest = 0, newOffset = 0, firstFree = 0;
+    ReadExact(kFirstFreeField, &firstFree, sizeof(firstFree));
+    try {
+        // 1. Room for it. A file that grows gets a little more than the record needs: that
+        //    part stays beside it as a FREE record, so a later, slightly larger version finds
+        //    room in the same place instead of growing the archive by a whole copy again.
+        if (grow) {
+            const int64_t slot = length + (std::max)(static_cast<int64_t>(length / 16), kFreeHeadBytes);
+            file.Resize(fileSize + slot);
+            PushFree(file, chain, fileSize, slot);
+            at = 0;
         }
-        if (node->parent) m_dirtyHashes.insert(node->parent);
-
-        m_stream.flush();
-        if (!m_stream.good())
-            throw std::runtime_error("GGPK in-place write failed for: " + node->name);
-        return;
-    }
-
-    // === Relocation: append new FILE record at end of file ===
-
-    // 1. Determine end of file
-    m_stream.seekg(0, std::ios::end);
-    int64_t newOffset = static_cast<int64_t>(m_stream.tellg());
-
-    // 2. Build record header
-    int32_t charSize = (m_version == 4) ? static_cast<int32_t>(sizeof(uint32_t))
-                                        : static_cast<int32_t>(sizeof(uint16_t));
-    int32_t nameChars = static_cast<int32_t>(node->name.size()) + 1; // include null terminator
-    int32_t nameBytes = nameChars * charSize;
-    int32_t headerOverhead = 8 + 4 + 32 + nameBytes; // length+tag + nameLength + hash + name
-    int32_t recordLength = headerOverhead + size;
-
-    int32_t tag = RecordTag::FILE;
-    int32_t nameLengthField = nameChars;
-
-    // A relocated Smoother index carries the same stored digest into its new record.
-    if (hashMode == RecordHashMode::Recompute)
-        ComputeSHA256(data, static_cast<size_t>(size), node->hash.data());
-
-    m_stream.seekp(static_cast<std::streamoff>(newOffset));
-    m_stream.write(reinterpret_cast<const char*>(&recordLength), sizeof(int32_t));
-    m_stream.write(reinterpret_cast<const char*>(&tag), sizeof(int32_t));
-    m_stream.write(reinterpret_cast<const char*>(&nameLengthField), sizeof(int32_t));
-
-    // Write the computed or preserved SHA-256 digest.
-    m_stream.write(reinterpret_cast<const char*>(node->hash.data()), 32);
-
-    // Write name in UTF-16LE (v3) or UTF-32 (v4)
-    if (m_version == 4) {
-        for (char c : node->name) {
-            uint32_t wc = static_cast<uint32_t>(static_cast<uint8_t>(c));
-            m_stream.write(reinterpret_cast<const char*>(&wc), sizeof(uint32_t));
+        space = chain[at];
+        rest = space.length - length;
+        newOffset = space.offset + rest;   // its end: the head of the FREE record stays valid
+        if (rest == 0)
+            UnlinkFree(file, chain, at);   // nothing may follow the chain into the new record
+        // 2. The new record, on the disk before anything names it.
+        file.WriteAt(newOffset, head.data(), head.size());
+        file.WriteAt(newOffset + static_cast<int64_t>(head.size()), data, static_cast<size_t>(size));
+        file.Flush();
+        if (rest != 0) {
+            WriteFreeLength(file, space.offset, rest);
+            file.Flush();
+            chain[at].length = rest;
         }
-        uint32_t null32 = 0;
-        m_stream.write(reinterpret_cast<const char*>(&null32), sizeof(uint32_t));
-    } else {
-        for (char c : node->name) {
-            uint16_t wc = static_cast<uint16_t>(static_cast<uint8_t>(c));
-            m_stream.write(reinterpret_cast<const char*>(&wc), sizeof(uint16_t));
-        }
-        uint16_t null16 = 0;
-        m_stream.write(reinterpret_cast<const char*>(&null16), sizeof(uint16_t));
-    }
-
-    // Write data
-    m_stream.write(reinterpret_cast<const char*>(data), static_cast<std::streamsize>(size));
-    m_stream.flush();
-
-    if (!m_stream.good())
-        throw std::runtime_error("GGPK relocation write failed for: " + node->name);
-
-    // 3. Mark old record as FREE
-    int64_t oldOffset = node->offset;
-    int32_t oldLength = node->length;
-    int32_t freeTag = RecordTag::FREE;
-    int64_t nextFreeOffset = 0;
-    m_stream.seekp(static_cast<std::streamoff>(oldOffset));
-    m_stream.write(reinterpret_cast<const char*>(&oldLength), sizeof(int32_t));
-    m_stream.write(reinterpret_cast<const char*>(&freeTag), sizeof(int32_t));
-    m_stream.write(reinterpret_cast<const char*>(&nextFreeOffset), sizeof(int64_t));
-    m_stream.flush();
-
-    // 4. Update node metadata
-    int64_t oldNodeOffset = node->offset;
-    node->offset = newOffset;
-    node->length = recordLength;
-    node->dataOffset = newOffset + headerOverhead;
-    node->dataLength = size;
-
-    // 5. Update parent directory entry to point to new offset
-    if (parentDir) {
-        for (size_t entryIdx = 0; entryIdx < parentDir->entries.size(); ++entryIdx) {
-            if (parentDir->entries[entryIdx].offset == oldNodeOffset) {
-                parentDir->entries[entryIdx].offset = newOffset;
-
-                int32_t parentCharSize = (m_version == 4) ? static_cast<int32_t>(sizeof(uint32_t))
-                                                          : static_cast<int32_t>(sizeof(uint16_t));
-                m_stream.seekg(static_cast<std::streamoff>(parentDir->offset + 8));
-                int32_t parentNameLen;
-                m_stream.read(reinterpret_cast<char*>(&parentNameLen), sizeof(int32_t));
-
-                int64_t entriesStart = parentDir->offset + 8 + 4 + 4 + 32
-                                       + static_cast<int64_t>(parentNameLen) * parentCharSize;
-                int64_t entryFilePos = entriesStart
-                    + static_cast<int64_t>(entryIdx) * (sizeof(uint32_t) + sizeof(int64_t))
-                    + sizeof(uint32_t);
-
-                m_stream.seekp(static_cast<std::streamoff>(entryFilePos));
-                m_stream.write(reinterpret_cast<const char*>(&newOffset), sizeof(int64_t));
-                m_stream.flush();
-
-                if (!m_stream.good())
-                    throw std::runtime_error("GGPK parent directory entry update failed");
-                break;
+        // 3. The switch.
+        Host::SetCrashStep("ggpk:save_replace");
+        file.WriteAt(entryAt, &newOffset, sizeof(newOffset));
+    } catch (...) {
+        // Give the room back (best effort) while the directory names the old record.
+        try {
+            int64_t named = 0;
+            ReadExact(entryAt, &named, sizeof(named));
+            if (named == node->offset) {
+                if (grow) {
+                    file.WriteAt(kFirstFreeField, &firstFree, sizeof(firstFree));
+                    file.Flush();
+                    file.Resize(fileSize);
+                } else {
+                    const FreeHead free{static_cast<uint32_t>(space.length), RecordTag::FREE, space.next};
+                    file.WriteAt(space.offset, &free, sizeof(free));
+                    if (rest == 0) {
+                        file.Flush();
+                        file.WriteAt(space.link, &space.offset, sizeof(space.offset));
+                    }
+                }
             }
+        } catch (const std::exception& ex) {
+            Host::LogWarn("[GGPK] Free space of Content.ggpk was lost: " + std::string(ex.what()));
         }
+        throw;
+    }
 
-        // Mark parent directory as dirty for hash cascade
-        m_dirtyHashes.insert(parentDir);
-    } else if (node->parent) {
-        // No explicit parentDir — use node's tracked parent
-        m_dirtyHashes.insert(node->parent);
+    const int64_t oldOffset = node->offset;
+    const int32_t oldLength = node->length;
+    for (GGPKEntry& entry : parent->entries)
+        if (entry.offset == oldOffset)
+            entry.offset = newOffset;
+    node->offset = newOffset;
+    node->length = length;
+    node->dataOffset = newOffset + static_cast<int64_t>(head.size());
+    node->dataLength = size;
+    node->hash = hash;
+    m_dirtyHashes.insert(parent);
+
+    // 4. The archive is complete with the new record. The old one becomes free space only once
+    //    the switch is on the disk; a failure here costs its space and nothing else.
+    try {
+        file.Flush();
+        FreeSpace(file, chain, oldOffset, oldLength);
+    } catch (const std::exception& ex) {
+        Host::LogWarn("[GGPK] The old " + node->name + " still takes " + std::to_string(oldLength)
+                      + " bytes of Content.ggpk: " + ex.what());
     }
 }
-
-// ============================================================================
-// Hash chain management (matches LibGGPK3 approach)
-// ============================================================================
 
 bool GGPKFile::ComputeSHA256(const uint8_t* data, size_t size, uint8_t outHash[32]) {
     BCRYPT_ALG_HANDLE hAlg = nullptr;
@@ -418,26 +541,13 @@ bool GGPKFile::ComputeSHA256(const uint8_t* data, size_t size, uint8_t outHash[3
     return ok;
 }
 
-void GGPKFile::WriteNodeHash(GGPKTreeNode* node) {
-    // FILE records: hash at offset + 12 (after length + tag + nameLength)
-    // PDIR records: hash at offset + 16 (after length + tag + nameLength + entryCount)
-    int64_t hashOffset = node->isDirectory
-        ? (node->offset + 16)
-        : (node->offset + 12);
-
-    m_stream.seekp(static_cast<std::streamoff>(hashOffset));
-    m_stream.write(reinterpret_cast<const char*>(node->hash.data()), 32);
-}
-
-void GGPKFile::RenewDirectoryHash(GGPKTreeNode* dirNode) {
-    if (!dirNode || !dirNode->isDirectory) return;
-
-    // Concatenate children hashes in entry order (matching LibGGPK3 RenewHash)
+void GGPKFile::RenewDirectoryHash(GGPKTreeNode* dirNode, WritableFile& file) {
+    // The digest of a directory: SHA-256 over its children's digests in entry order, as
+    // LibGGPK3's RenewHash computes it.
     std::vector<uint8_t> combined;
     combined.reserve(dirNode->entries.size() * 32);
 
     for (const auto& entry : dirNode->entries) {
-        // Find child node matching this entry's offset
         bool found = false;
         for (const auto& [name, child] : dirNode->children) {
             if (child->offset == entry.offset) {
@@ -447,47 +557,41 @@ void GGPKFile::RenewDirectoryHash(GGPKTreeNode* dirNode) {
             }
         }
         if (!found) {
-            // Entry points to a FREE or unloaded record — can't compute accurate hash,
-            // append zeros to maintain correct concatenation length
+            // A FREE or unread record has no digest here: zeros keep the length right.
             combined.resize(combined.size() + 32, 0);
         }
     }
 
-    // SHA256(child[0].hash || child[1].hash || ... || child[n].hash)
     ComputeSHA256(combined.data(), combined.size(), dirNode->hash.data());
-    WriteNodeHash(dirNode);
+    // PDIR record: length, tag, nameLength, entryCount, digest
+    file.WriteAt(dirNode->offset + 16, dirNode->hash.data(), dirNode->hash.size());
 }
 
 void GGPKFile::RenewHashes(bool forceRenewRoot) {
     ThrowIfReadOnly("GGPK hash update");
-    std::lock_guard<std::mutex> lock(m_streamMutex);
+    std::lock_guard<std::mutex> lock(m_writeMutex);
+    std::optional<WritableFile> file;   // opened once a digest really changes
 
-    m_dirtyHashes.erase(nullptr);
-
-    // Cascade: process dirty directories, adding parents until stable.
-    // By default, Root and Root's direct children are NOT renewed —
-    // this preserves the official hash chain so the game won't re-patch.
-    size_t prevCount = 0;
-    while (m_dirtyHashes.size() != prevCount) {
-        prevCount = m_dirtyHashes.size();
-
-        auto snapshot = std::vector<GGPKTreeNode*>(m_dirtyHashes.begin(), m_dirtyHashes.end());
-        for (auto* dr : snapshot) {
-            if (forceRenewRoot || (dr != m_root.get() && dr->parent != m_root.get())) {
-                RenewDirectoryHash(dr);
-                m_dirtyHashes.erase(dr);
-                if (dr->parent) {
-                    m_dirtyHashes.insert(dr->parent);
-                }
-            }
+    // From the changed directories upwards, until only Root and its direct children are left.
+    for (bool renewed = true; renewed;) {
+        renewed = false;
+        for (auto* dr : std::vector<GGPKTreeNode*>(m_dirtyHashes.begin(), m_dirtyHashes.end())) {
+            if (!forceRenewRoot && (dr == m_root.get() || dr->parent == m_root.get()))
+                continue;
+            if (!file)
+                file = OpenForWriting();
+            RenewDirectoryHash(dr, *file);
+            m_dirtyHashes.erase(dr);
+            if (dr->parent)
+                m_dirtyHashes.insert(dr->parent);
+            renewed = true;
         }
-
-        m_dirtyHashes.erase(nullptr);
     }
 
-    m_stream.flush();
+    if (file)
+        file->Flush();
 
-    // Clear remaining un-processable entries (Root / Root's children)
+    // What is left was kept on purpose (Root and its direct children).
     m_dirtyHashes.clear();
 }
 

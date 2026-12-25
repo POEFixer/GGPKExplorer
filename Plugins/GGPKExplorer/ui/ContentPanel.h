@@ -6,7 +6,7 @@
 #include "../core/GGPKExplorerSettings.h"
 #include "../viewers/IViewer.h"
 #include "../viewers/PropertiesViewer.h"
-#include "../core/VirtualTree.h"
+#include <functional>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -15,7 +15,7 @@
 
 namespace GGPKExp {
 
-// Forward declarations — concrete viewers are only needed in the .cpp
+class AsyncTaskRunner;
 class HexViewer;
 class TextViewer;
 class ImageViewer;
@@ -31,38 +31,63 @@ class ContentPanel {
 public:
     void SetManager(GGPKManager* mgr) { m_manager = mgr; }
     void SetD3DDevice(ID3D11Device* device);
-    void SetVirtualTree(VirtualTree* tree);
     void SetDatSchema(DatSchema* schema);
-    void SetTaskRunner(AsyncTaskRunner* runner) { m_taskRunner = runner; }
-    // Phase 7: propagate host FA6 atlas availability to DatViewer.
+    // Handed on to the viewers that hold it. nullptr before the runner is destroyed (the plugin
+    // is turned off): a table then decodes on the drawing thread, a skill tree reports it.
+    void SetTaskRunner(AsyncTaskRunner* runner);
+    /// Whether the host's fonts have the FontAwesome 6 icons (the DAT viewer's buttons).
     void SetFA6Available(bool available);
 
-    // Phase 7 / T23: persisted DatViewer CellEditorPanel width. Plugin pushes
-    // the loaded value via SetDatEditorPanelWidth (cached until DatViewer is
-    // lazily created in InitViewers). GetDatEditorPanelWidth returns either
-    // the live viewer width or the cached value if the viewer does not yet
-    // exist (e.g. plugin shutdown before any file was opened).
+    /// The width of the DAT viewer's cell editor, saved in config/settings.json.
     void  SetDatEditorPanelWidth(float w);
     float GetDatEditorPanelWidth() const;
 
-    /// Call when user selects a new file in the tree.
+    /// Shows another file, or nothing. Unsaved edits are dropped: ask first (HasUnsavedEdits).
     void LoadFile(const std::string& path, const std::string& name,
                   int64_t size, FileType type, void* nodePtr);
     void Clear();
     void Render();
+
+    /// The file shown ("" for none).
+    const std::string& ShownPath() const { return m_currentPath; }
+    /// It could not be read or shown.
+    bool LoadFailed() const { return !m_loadError.empty(); }
+    /// Edits of the shown file that are not in the archive: text, table cells, an import.
+    bool HasUnsavedEdits() const;
+    /// Writes them. On failure they stay, and the viewer says why.
+    bool SaveEdits();
+    /// The last save of the shown text was refused and its edits are still there.
+    bool TextSaveRefused() const;
+    /// The shown file was written by something else (Replace): its new bytes, the same tab and place.
+    void ReloadShown();
+
+    /// A save here wrote the shown file: its path and new size.
+    using WrittenCallback = std::function<void(const std::string& path, int64_t size)>;
+    void SetOnWritten(WrittenCallback cb) { m_onWritten = std::move(cb); }
+    /// The archive refused a save: its reason.
+    using SaveFailedCallback = std::function<void(const std::string& reason)>;
+    void SetOnSaveFailed(SaveFailedCallback cb) { m_onSaveFailed = std::move(cb); }
+    using LogCallback = std::function<void(const char* category, const std::string& message)>;
+    void SetLogCallback(LogCallback cb) { m_log = std::move(cb); }
+
     // The DAT viewer's Find references scan is reading the archive (Clear stops it).
     bool IsDatReferenceScanRunning() const;
+    void CancelDatReferenceScan();
+    /// The text editor had the keyboard in the last frame.
+    bool EditorFocused() const { return m_editorFocused; }
+    /// A link of the shown file leads nowhere (the text view says so at the link).
+    void ShowLinkNotFound(const std::string& path);
 
     void ScrollToLine(int line);
     void ScrollToRow(int row);
 
-    // For DatViewer foreign key navigation
+    /// A link the user followed in the shown file: a path in a text, or a table and its row (-1 for
+    /// none). Render sets it, GGPKExplorer takes it.
     std::string pendingNavigatePath;
     int pendingNavigateRow = -1;
-    std::string navNotFoundPath;    // set by GGPKExplorer when NavigateToPath lookup fails
 
-    // Forwarders to the model viewer (MeshViewer). These cache state until
-    // the viewers are lazily created in InitViewers(), then apply it.
+    // Settings of the model view and the skill tree. These setters may come before the viewers
+    // exist: InitViewers hands the values on.
     void SetAnimPanelState(GGPKExp::AnimationPanelState* state);
     void SetPlaybackSpeedPtr(float* ptr);
     void SetUiSettings(GGPKExp::GGPKExplorerUiSettings* settings);
@@ -76,7 +101,6 @@ private:
     std::string m_currentName;
     FileType m_currentType = FileType::Unknown;
     void* m_currentNodePtr = nullptr;
-    int64_t m_currentSize = 0;
 
     std::vector<uint8_t> m_fileData;
     bool m_dataLoaded = false;
@@ -88,24 +112,24 @@ private:
 
     FileProperties m_properties;
 
-    // --- Viewer map: FileType -> IViewer (all viewers including MeshViewer) ---
     std::unordered_map<FileType, std::unique_ptr<IViewer>> m_viewers;
-    // Per-viewer loaded flags, keyed by FileType (lazy loading per tab)
+    // The viewers that hold the shown file: each is filled when its tab is drawn first.
     std::unordered_map<FileType, bool> m_viewerLoaded;
 
-    VirtualTree* m_tree = nullptr;           // non-owning, lifetime guaranteed by GGPKExplorer
     DatSchema* m_schema = nullptr;          // non-owning, lifetime guaranteed by GGPKExplorer
     AsyncTaskRunner* m_taskRunner = nullptr; // non-owning, lifetime guaranteed by GGPKExplorer
     ID3D11Device* m_device = nullptr;        // non-owning, lifetime guaranteed by host (ImGui D3D device)
-    bool m_fa6Available = false;             // Phase 7 gate: cached until DatViewer is lazily created
-    float m_cachedDatEditorPanelWidth = 400.0f; // Phase 7 / T23: cached until DatViewer exists
+    bool m_fa6Available = false;
+    float m_cachedDatEditorPanelWidth = 400.0f; // until the DAT viewer exists, then its own counts
 
     bool m_viewersInitialized = false;
     bool m_isLikelyText = false;
-    bool m_isLoading = false;
+    bool m_editorFocused = false;
 
-    // Cached animation settings; applied to viewers when they exist (either
-    // immediately if initialized, or via InitViewers() on first creation).
+    WrittenCallback m_onWritten;
+    SaveFailedCallback m_onSaveFailed;
+    LogCallback m_log;
+
     GGPKExp::AnimationPanelState* m_animPanelState = nullptr;
     GGPKExp::MeshViewSettings*    m_viewSettings = nullptr;
     float m_initialPlaybackSpeed = 1.0f;
@@ -118,31 +142,27 @@ private:
     DefaultTab m_defaultTab = DefaultTab::None;
     bool m_tabSelectionApplied = false;
 
-    // Deferred scroll — applied after lazy data loading
+    // Jumps that came before the file was read, -1 = none
     int m_deferredScrollLine = -1;
     int m_deferredScrollRow = -1;
+    int m_deferredTopLine = -1;   // back to where the text was before ReloadShown
 
-    // Unsaved changes prompt
-    bool m_showSavePrompt = false;
-    std::string m_pendingPath;
-    std::string m_pendingName;
-    int64_t m_pendingSize = 0;
-    FileType m_pendingType = FileType::Unknown;
-    void* m_pendingNodePtr = nullptr;
-
-    void DoLoadFile(const std::string& path, const std::string& name,
-                    int64_t size, FileType type, void* nodePtr);
-
+    // The text tab is offered for this file (text by its type, or by its content).
+    bool HasTextTab() const;
+    // First use of a tab: the file read, its viewer filled, a waiting jump done.
+    void EnsureViewerLoaded(FileType type);
+    // A viewer's Save: into the archive, and to the other tabs of this file.
+    bool WriteShown(std::vector<uint8_t> bytes, FileType savedIn, std::string* error);
     void EnsureDataLoaded();
     void InitViewers();
     // The DAT schema is loaded (game data the host may still be downloading).
     bool SchemaReady() const;
 
-    // Typed accessors for viewers with extra methods beyond IViewer
+    // nullptr before InitViewers
     TextViewer* GetTextViewer();
     DatViewer* GetDatViewer();
 
-    // Helper: get viewer for a FileType, returns nullptr if not found
+    // Shader files have the text viewer, a type without a viewer the hex one; nullptr before InitViewers.
     IViewer* GetViewer(FileType type);
 };
 

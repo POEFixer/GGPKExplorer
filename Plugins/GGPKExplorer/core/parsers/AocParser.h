@@ -1,21 +1,19 @@
 #pragma once
 
-#include "../Result.h"
 #include "AocTokenizer.h"
 #include "AocTypes.h"
-#include <cstdint>
-#include <cstddef>
-#include <string>
 #include <vector>
 
 namespace GGPKExp { namespace Parsers {
 
-// Parses a stream of AocLine tokens into a raw AocFile AST.
-// Does NOT follow extends — caller uses AocResolver for that.
-// On success: returns AocFile with:
-//   - version, extendsPath from header
-//   - blocks[] with each top-level block
-//   - each block's `properties` (generic AocRawNode tree)
-Result<AocFile> ParseAoc(const std::vector<AocLine>& lines);
+// Takes the parents and the model lines out of a tokenized .ao file.
+//
+// Blocks nest: since PoE2 1.0 the client blocks (SkinMesh, ClientAnimationController, ...)
+// stand inside `client { }`, before it they stood at the top level. Both are read; every
+// other block is stepped over with its braces balanced. Broken blocks never fail the file:
+// what was read before and after them counts, `warning` says where it broke.
+//
+// Parents are not followed: AocResolver does that.
+AocFile ParseAoc(const std::vector<AocLine>& lines);
 
 }} // namespace GGPKExp::Parsers

@@ -1,13 +1,14 @@
 #pragma once
 #include "FileRecord.h"
 #include <algorithm>
+#include <cctype>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
 namespace GGPK {
 
-/// Base class for tree nodes (directories and files).
 class ITreeNode {
 public:
     virtual ~ITreeNode() = default;
@@ -15,7 +16,6 @@ public:
     virtual bool IsDirectory() const = 0;
 };
 
-/// A directory node in the file tree.
 class DirectoryNode : public ITreeNode {
 public:
     explicit DirectoryNode(std::string name, DirectoryNode* parent = nullptr)
@@ -29,7 +29,6 @@ public:
     std::vector<std::unique_ptr<ITreeNode>>& GetChildren() { return m_children; }
     const std::vector<std::unique_ptr<ITreeNode>>& GetChildren() const { return m_children; }
 
-    /// Find a child directory by name. Returns nullptr if not found.
     DirectoryNode* FindChildDir(const std::string& name) {
         for (auto& child : m_children) {
             if (child->IsDirectory() && child->GetName() == name)
@@ -38,18 +37,7 @@ public:
         return nullptr;
     }
 
-    /// Find a child file by name. Returns nullptr if not found.
     class FileNode* FindChildFile(const std::string& name);
-
-    /// Get or create a child directory.
-    DirectoryNode* GetOrCreateChildDir(const std::string& name) {
-        auto* existing = FindChildDir(name);
-        if (existing) return existing;
-        auto node = std::make_unique<DirectoryNode>(name, this);
-        auto* ptr = node.get();
-        m_children.push_back(std::move(node));
-        return ptr;
-    }
 
     /// Append a new child directory (no lookup; Index::BuildTree knows it is new).
     DirectoryNode* AddChildDir(std::string name) {
@@ -59,19 +47,15 @@ public:
         return ptr;
     }
 
-    /// Add a child node.
     void AddChild(std::unique_ptr<ITreeNode> child) {
         m_children.push_back(std::move(child));
     }
 
-    /// Recursively collect all FileNode descendants.
     void CollectFiles(std::vector<class FileNode*>& out);
 
-    /// Recursively collect all FileNode descendants matching a filter.
     void CollectFiles(std::vector<class FileNode*>& out,
                       const std::function<bool(const FileNode&)>& filter);
 
-    /// Recursively collect all FileNode descendants with given extension.
     void CollectFilesByExtension(std::vector<class FileNode*>& out, const std::string& ext);
 
 private:
@@ -80,7 +64,6 @@ private:
     std::vector<std::unique_ptr<ITreeNode>> m_children;
 };
 
-/// A file node in the file tree, wrapping a FileRecord.
 class FileNode : public ITreeNode {
 public:
     FileNode(std::string name, FileRecord* record, DirectoryNode* parent)
@@ -92,7 +75,7 @@ public:
     FileRecord* GetRecord() const { return m_record; }
     DirectoryNode* GetParent() const { return m_parent; }
 
-    /// Check if the file name ends with the given extension (case-insensitive).
+    /// `ext` with its dot, in any letter case.
     bool HasExtension(const std::string& ext) const {
         if (ext.size() > m_name.size()) return false;
         auto nameEnd = m_name.substr(m_name.size() - ext.size());
@@ -109,7 +92,7 @@ private:
     DirectoryNode* m_parent;
 };
 
-// Inline implementations that need FileNode to be complete
+// Below, because they need the complete FileNode.
 inline FileNode* DirectoryNode::FindChildFile(const std::string& name) {
     for (auto& child : m_children) {
         if (!child->IsDirectory() && child->GetName() == name)

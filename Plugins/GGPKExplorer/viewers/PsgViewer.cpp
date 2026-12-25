@@ -9,18 +9,16 @@
 #include <chrono>
 #include <cstdio>
 #include <cmath>
+#include <map>
+#include <unordered_set>
 
 namespace GGPKExp {
-
-// ---------------------------------------------------------------------------
-// Local helpers for schema/cell decoding
-// ---------------------------------------------------------------------------
 
 namespace {
 
 struct ColumnMap {
-    std::unordered_map<std::string, int> offsets;   // column name -> byte offset
-    std::unordered_map<std::string, const ColumnDef*> defs;  // column name -> ColumnDef*
+    std::unordered_map<std::string, int> offsets;   // column name -> byte offset in the row
+    std::unordered_map<std::string, const ColumnDef*> defs;
 };
 
 ColumnMap BuildColumnMap(const SchemaTable& table) {
@@ -36,8 +34,7 @@ ColumnMap BuildColumnMap(const SchemaTable& table) {
     return out;
 }
 
-// Convenience: decode a single cell by column name; returns monostate if
-// the column wasn't found in the map.
+// std::monostate when the schema has no such column.
 CellValue DecodeByName(const DatFile& dat, uint32_t row, const ColumnMap& map, const std::string& name) {
     auto offIt = map.offsets.find(name);
     auto defIt = map.defs.find(name);
@@ -70,28 +67,19 @@ int64_t GetForeignRow(const CellValue& v) {
     return -1;
 }
 
+// One number per element, -1 for "no row": a node's stat i goes with its value i.
 std::vector<int64_t> GetForeignRowArray(const CellValue& v) {
     std::vector<int64_t> out;
     if (!std::holds_alternative<CellArray>(v)) return out;
     const auto& arr = std::get<CellArray>(v);
     out.reserve(arr.items.size());
-    for (const auto& item : arr.items) {
-        if (std::holds_alternative<int64_t>(item)) out.push_back(std::get<int64_t>(item));
-    }
+    for (const auto& item : arr.items) out.push_back(GetForeignRow(item));
     return out;
 }
 
 } // namespace
 
-// ---------------------------------------------------------------------------
-// LoadData / Clear
-// ---------------------------------------------------------------------------
-
 void PsgViewer::LoadData(std::vector<uint8_t> data, const std::string& path) {
-    // Minimal kickoff: stash the PSG bytes and enter Preparing. The heavy
-    // synchronous GGPK read work runs in DoMainThreadPrep on the second
-    // Preparing frame (after the spinner has drawn once), so the UI never
-    // freezes before the spinner appears.
     Clear();
     m_loadingPath = path;
     m_pending.data = std::move(data);
@@ -114,9 +102,6 @@ void PsgViewer::DoMainThreadPrep() {
         return;
     }
 
-    // --------- Gather all GGPK bytes on the main thread ---------
-    // The worker thread only sees bytes + schema copies; it never touches
-    // the (thread-unsafe) GGPKManager.
     PsgAsyncInput input;
     input.psgBytes = std::move(m_pending.data);
 
@@ -129,11 +114,9 @@ void PsgViewer::DoMainThreadPrep() {
         return true;
     };
 
-    // Stats.datc64
     if (!readGgpk("Data/Balance/Stats.datc64", input.statsBytes))
         readGgpk("Data/Stats.datc64", input.statsBytes);
 
-    // PassiveSkills.datc64
     if (!readGgpk("Data/Balance/PassiveSkills.datc64", input.passiveBytes))
         readGgpk("Data/PassiveSkills.datc64", input.passiveBytes);
 
@@ -172,15 +155,12 @@ void PsgViewer::DoMainThreadPrep() {
         }
     }
 
-    // --------- Schema copies (cheap) ---------
     if (const SchemaTable* t = m_schema->FindTable("Stats"))  input.statsTable  = *t;
     if (const SchemaTable* t = m_schema->FindTable("PassiveSkills")) input.passiveTable = *t;
 
-    // --------- Launch worker ---------
     m_loadState = LoadState::Loading;
     m_loadFuture = m_taskRunner->Submit<PsgAsyncResult>(
-        [payload = std::move(input)](std::atomic<bool>& /*cancel*/,
-                                     AsyncTaskRunner::ProgressCallback /*progress*/) -> Result<PsgAsyncResult> {
+        [payload = std::move(input)](const std::atomic<bool>& /*stop*/) -> Result<PsgAsyncResult> {
             return PsgViewer::DoParseWork(payload);
         });
 
@@ -188,6 +168,7 @@ void PsgViewer::DoMainThreadPrep() {
 }
 
 void PsgViewer::Clear() {
+    m_drawNodes.clear();
     m_psg = {};
     m_skillInfo.clear();
     m_skillInfoLoaded = false;
@@ -197,14 +178,10 @@ void PsgViewer::Clear() {
     m_iconLoadState = IconLoadState::Idle;
     m_iconsLoadedThisLoad = 0;
     m_iconsTotalThisLoad = 0;
-    m_ascNodeToClass.clear();
     m_selectedClassIdx = -1;
     m_loadState = LoadState::Idle;
     m_loadingPath.clear();
-    // Worker's promise is held alive by a shared_ptr captured in the task
-    // lambda (see AsyncTaskRunner::Submit). Dropping our future just abandons
-    // our half of the shared state; the worker still completes cleanly and
-    // the result is destroyed along with the shared_ptr.
+    // A worker that still runs needs nothing of this object: it finishes, and its result is dropped.
     m_loadFuture = {};
     m_loaded = false;
     m_error.clear();
@@ -212,6 +189,7 @@ void PsgViewer::Clear() {
     m_zoom = 1.0f;
     m_pan = {0, 0};
     m_dragging = false;
+    m_dragMoved = false;
     m_selectedNodeHash = 0;
     m_hoveredNodeHash = 0;
     m_needsFit = true;
@@ -220,33 +198,21 @@ void PsgViewer::Clear() {
     m_prepareFrameDrawn = false;
     m_searchBuf[0] = '\0';
     m_searchMatches.clear();
-    m_searchMatchSet.clear();
     m_searchIndex = -1;
     m_searchableTextCache.clear();
     m_canvasLastSize = ImVec2(0, 0);
 
-    // Language state (Task 3.5): reset per-language maps; keep
-    // m_currentLang so the user's last choice survives reload.
+    // m_currentLang stays: it is the user's choice.
     m_availableLangs.clear();
     m_statFormatsByLang.clear();
     m_statRowToId.clear();
     m_settingsDirty = false;
 }
 
-// ---------------------------------------------------------------------------
-// Render — default delegate to Visual view
-// ---------------------------------------------------------------------------
-
 void PsgViewer::Render() {
-    // Default delegate: visual is the main view. ContentPanel calls
-    // RenderVisual()/RenderMetadata() directly for the split tabs; any
-    // generic IViewer caller gets the tree.
+    // ContentPanel draws the two tabs itself, with RenderVisual and RenderMetadata.
     RenderVisual();
 }
-
-// ---------------------------------------------------------------------------
-// ComputeBounds
-// ---------------------------------------------------------------------------
 
 void PsgViewer::ComputeBounds() {
     if (m_psg.groups.empty()) return;
@@ -263,10 +229,6 @@ void PsgViewer::ComputeBounds() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// FitToView
-// ---------------------------------------------------------------------------
 
 void PsgViewer::FitToView(ImVec2 availSize) {
     float rangeX = m_maxX - m_minX;
@@ -287,18 +249,10 @@ void PsgViewer::FitToView(ImVec2 availSize) {
     m_needsFit = false;
 }
 
-// ---------------------------------------------------------------------------
-// WorldToScreen
-// ---------------------------------------------------------------------------
-
 ImVec2 PsgViewer::WorldToScreen(float wx, float wy, ImVec2 origin, ImVec2 /*size*/) const {
     return ImVec2(origin.x + wx * m_zoom + m_pan.x,
                   origin.y + wy * m_zoom + m_pan.y);
 }
-
-// ---------------------------------------------------------------------------
-// RenderMetadata
-// ---------------------------------------------------------------------------
 
 void PsgViewer::RenderMetadata() {
     if (PollLoadState()) {
@@ -450,20 +404,14 @@ void PsgViewer::RenderMetadata() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DoParseWork — pure worker-thread parse of PSG + PassiveSkills + Stats + .csd
-// ---------------------------------------------------------------------------
-
 Result<PsgAsyncResult> PsgViewer::DoParseWork(const PsgAsyncInput& input) {
     PsgAsyncResult out;
 
-    // --------- 1. Parse PSG ---------
     auto psgResult = Parsers::ParsePsg(input.psgBytes.data(), input.psgBytes.size());
     if (!psgResult)
         return Result<PsgAsyncResult>::Fail(psgResult.error);
     out.psg = std::move(psgResult.value);
 
-    // --------- 2. Column maps ---------
     if (input.statsTable.columns.empty() || input.passiveTable.columns.empty())
         return Result<PsgAsyncResult>::Fail("Schema not provided");
 
@@ -475,7 +423,7 @@ Result<PsgAsyncResult> PsgViewer::DoParseWork(const PsgAsyncInput& input) {
         return Result<PsgAsyncResult>::Fail("Required columns missing from schema");
     }
 
-    // --------- 3. Stats.datc64 — rowIdx -> statId ---------
+    // Stats.datc64: row -> stat id
     std::unordered_map<int64_t, std::string> statRowToId;
     {
         DatFile dat = Parse(input.statsBytes);
@@ -488,22 +436,16 @@ Result<PsgAsyncResult> PsgViewer::DoParseWork(const PsgAsyncInput& input) {
         }
     }
 
-    // --------- 4. All .csd files -> per-language statId -> format ---------
     Parsers::CsdMultiLangFormatMap statFormatsByLang;
     for (const auto& bytes : input.csdBytes) {
         std::vector<std::string> includes;
         Parsers::ParseCsdMultiLang(bytes.data(), bytes.size(), statFormatsByLang, includes);
-        // Includes are already walked by virtue of loading every .csd file in
-        // Data/StatDescriptions/, so we drop them here.
+        // The included files are among csdBytes already: the whole folder was read.
     }
 
-    // --------- 5. PassiveSkills.datc64 ---------
     DatFile passives = Parse(input.passiveBytes);
     if (!passives.valid)
         return Result<PsgAsyncResult>::Fail("PassiveSkills.datc64 parse failed");
-
-    std::vector<std::string> iconPaths;
-    iconPaths.reserve(1024);
 
     for (uint32_t row = 0; row < passives.rowCount; ++row) {
         uint16_t graphId = GetU16(DecodeByName(passives, row, passiveCols, "PassiveSkillGraphId"));
@@ -543,16 +485,11 @@ Result<PsgAsyncResult> PsgViewer::DoParseWork(const PsgAsyncInput& input) {
         info.keystoneId = GetForeignRow(DecodeByName(passives, row, passiveCols, "KeystoneId"));
         info.atlasSubTree = GetForeignRow(DecodeByName(passives, row, passiveCols, "AtlasSubTree"));
         info.characters = GetForeignRowArray(DecodeByName(passives, row, passiveCols, "Characters"));
-        info.buffs = GetForeignRowArray(DecodeByName(passives, row, passiveCols, "PassiveSkillBuffs"));
-        info.reminderStrings = GetForeignRowArray(DecodeByName(passives, row, passiveCols, "ReminderStrings"));
 
-        if (!info.iconPath.empty()) iconPaths.push_back(info.iconPath);
         out.skillInfo[graphId] = std::move(info);
     }
 
-    // --------- 6. Build class -> ascendancy-subtree map ---------
-    // Build undirected adjacency from PSG edges. Mirrors BuildClassAscendancyMap
-    // but works on the local `out.psg` and `out.skillInfo` (no member state).
+    // The ascendancy nodes of each class. The file stores an edge in one direction only.
     std::unordered_map<uint32_t, std::vector<uint32_t>> adj;
     adj.reserve(out.psg.totalNodes);
     for (const auto& group : out.psg.groups) {
@@ -583,35 +520,64 @@ Result<PsgAsyncResult> PsgViewer::DoParseWork(const PsgAsyncInput& input) {
         }
     }
 
-    // --------- 7. Deduplicate icon paths ---------
-    std::sort(iconPaths.begin(), iconPaths.end());
-    iconPaths.erase(std::unique(iconPaths.begin(), iconPaths.end()), iconPaths.end());
-    out.iconPaths = std::move(iconPaths);
-
     out.statFormatsByLang = std::move(statFormatsByLang);
     out.statRowToId = std::move(statRowToId);
 
     return Result<PsgAsyncResult>::Ok(std::move(out));
 }
 
-// ---------------------------------------------------------------------------
-// LoadIconsSync — main-thread D3D texture creation for parsed icon paths
-// ---------------------------------------------------------------------------
+// Drawn node radii in pixels at zoom 1.
+static constexpr float kBaseRadiusSmall    = 36.0f;
+static constexpr float kBaseRadiusNotable  = 54.0f;
+static constexpr float kBaseRadiusRoot     = 72.0f;
+static constexpr float kBaseRadiusJewel    = 42.0f;
 
-void PsgViewer::LoadIconsSync(const std::vector<std::string>& iconPaths) {
-    // Note: despite the name, this no longer blocks. It seeds the icon queue
-    // which PumpIconQueue() drains a handful at a time from PollLoadState,
-    // rate-limiting DDS decode to keep the NVIDIA driver from crashing.
+void PsgViewer::BuildDrawNodes(const std::unordered_map<uint32_t, uint32_t>& ascNodeToClass) {
+    m_drawNodes.clear();
+    m_drawNodes.reserve(m_psg.totalNodes);
+    std::unordered_map<uint32_t, uint32_t> indexByHash;
+    for (const auto& group : m_psg.groups) {
+        for (const auto& node : group.nodes) {
+            DrawNode draw;
+            draw.node = &node;
+            draw.skill = GetSkillInfo(node.hash);
+            const auto& roots = m_psg.rootNodes;
+            draw.isRoot = std::find(roots.begin(), roots.end(), node.hash) != roots.end();
+            draw.isJewel = group.isJewel || (draw.skill && draw.skill->isJewelSocket);
+            draw.isAscendancy = draw.skill && draw.skill->ascendancy >= 0;
+            if (const auto it = ascNodeToClass.find(node.hash); it != ascNodeToClass.end())
+                draw.ascendancyRoot = it->second;
+
+            if (draw.isRoot || (draw.skill && draw.skill->isKeystone)) draw.baseRadius = kBaseRadiusRoot;
+            else if (draw.skill && draw.skill->isNotable)              draw.baseRadius = kBaseRadiusNotable;
+            else if (draw.isJewel)                                     draw.baseRadius = kBaseRadiusJewel;
+            else if (node.orbit == 0)                                  draw.baseRadius = kBaseRadiusNotable;
+            else                                                       draw.baseRadius = kBaseRadiusSmall;
+
+            indexByHash[node.hash] = static_cast<uint32_t>(m_drawNodes.size());
+            m_drawNodes.push_back(std::move(draw));
+        }
+    }
+    for (DrawNode& draw : m_drawNodes) {
+        for (const auto& edge : draw.node->edges)
+            if (const auto it = indexByHash.find(edge.targetHash); it != indexByHash.end())
+                draw.targets.push_back(it->second);
+    }
+}
+
+void PsgViewer::QueueIcons() {
+    m_iconQueue.clear();
     if (!m_device) {
         m_iconsLoaded = false;
         return;
     }
     m_icons.Initialize(m_device, m_manager);
 
-    m_iconQueue.clear();
-    for (const auto& p : iconPaths) {
-        if (!p.empty()) m_iconQueue.push_back(p);
-    }
+    std::map<std::string, std::vector<uint32_t>> nodesByIcon;   // path order: neighbours share bundles
+    for (uint32_t i = 0; i < m_drawNodes.size(); ++i)
+        if (const auto* skill = m_drawNodes[i].skill; skill && !skill->iconPath.empty())
+            nodesByIcon[skill->iconPath].push_back(i);
+    for (auto& [path, nodes] : nodesByIcon) m_iconQueue.push_back({ path, std::move(nodes) });
     m_iconsLoadedThisLoad = 0;
     m_iconsTotalThisLoad = static_cast<int>(m_iconQueue.size());
     if (m_iconQueue.empty()) {
@@ -623,18 +589,14 @@ void PsgViewer::LoadIconsSync(const std::vector<std::string>& iconPaths) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PumpIconQueue — drains up to kIconsPerFrame icons each call, wrapping every
-// load in SEH to survive NVIDIA driver crashes in CreateDDSTextureFromMemory.
-// ---------------------------------------------------------------------------
-
 void PsgViewer::PumpIconQueue() {
     if (m_iconLoadState != IconLoadState::Loading) return;
     int budget = kIconsPerFrame;
     while (budget-- > 0 && !m_iconQueue.empty()) {
-        std::string path = std::move(m_iconQueue.front());
+        const IconRequest request = std::move(m_iconQueue.front());
         m_iconQueue.pop_front();
-        m_icons.LoadOneSafe(path);
+        const ImTextureID icon = m_icons.Load(request.path);
+        for (const uint32_t node : request.nodes) m_drawNodes[node].icon = icon;
         m_iconsLoadedThisLoad++;
     }
     if (m_iconQueue.empty()) {
@@ -643,44 +605,33 @@ void PsgViewer::PumpIconQueue() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// PollLoadState — drives the state machine from the render thread
-// ---------------------------------------------------------------------------
-
 bool PsgViewer::PollLoadState() {
-    // Preparing: the first frame draws the spinner with no work done, the
-    // second frame does the synchronous GGPK reads + worker dispatch. This
-    // keeps the UI responsive so users see the spinner immediately instead
-    // of a ~1s freeze before loading visibly starts.
     if (m_loadState == LoadState::Preparing) {
         if (!m_prepareFrameDrawn) {
             m_prepareFrameDrawn = true;
-            return true;   // first frame — just draw spinner
+            return true;
         }
-        DoMainThreadPrep();   // second frame — GGPK reads + launch worker
-        return true;          // state is now Loading or Error; spinner anyway
+        DoMainThreadPrep();
+        return true;
     }
     if (m_loadState == LoadState::Error) {
-        return false;   // caller renders the error message itself
+        return false;
     }
     if (m_loadState == LoadState::Idle) {
-        return false;   // nothing loaded yet — caller shows its empty state
+        return false;
     }
     if (m_loadState == LoadState::Ready) {
-        // Drain a budget of icon loads each frame; NVIDIA-driver-safe via SEH.
         PumpIconQueue();
         return false;
     }
 
-    // Loading: check the future.
     if (!m_loadFuture.valid()) {
-        // Defensive: shouldn't happen, but treat as error if it does.
         m_error = "Async load future lost";
         m_loadState = LoadState::Error;
         return false;
     }
     if (m_loadFuture.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
-        return true;   // spinner
+        return true;
     }
 
     Result<PsgAsyncResult> res = m_loadFuture.get();
@@ -690,15 +641,12 @@ bool PsgViewer::PollLoadState() {
         return false;
     }
 
-    // Success: move results into members.
     PsgAsyncResult& r = res.value;
     m_psg = std::move(r.psg);
     m_skillInfo = std::move(r.skillInfo);
-    m_ascNodeToClass = std::move(r.ascNodeToClass);
     m_statFormatsByLang = std::move(r.statFormatsByLang);
     m_statRowToId = std::move(r.statRowToId);
 
-    // Build available-languages list: English first, rest alphabetical.
     m_availableLangs.clear();
     m_availableLangs.reserve(m_statFormatsByLang.size());
     for (auto& [lang, _unused] : m_statFormatsByLang) {
@@ -711,7 +659,6 @@ bool PsgViewer::PollLoadState() {
         std::rotate(m_availableLangs.begin(), itEn, itEn + 1);
     }
 
-    // Initialize active language from settings (fallback: "English").
     if (m_settings) {
         m_currentLang = m_settings->statDescLanguage;
     }
@@ -722,12 +669,10 @@ bool PsgViewer::PollLoadState() {
 
     m_skillInfoLoaded = !m_skillInfo.empty();
 
-    // Recompute bounds off the freshly moved psg.
     ComputeBounds();
 
-    // Main-thread icon upload — short freeze, no spinner during this window
-    // (acceptable per the spec).
-    LoadIconsSync(r.iconPaths);
+    BuildDrawNodes(r.ascNodeToClass);
+    QueueIcons();
 
     m_loaded = true;
     m_needsFit = true;
@@ -736,10 +681,6 @@ bool PsgViewer::PollLoadState() {
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Search helpers
-// ---------------------------------------------------------------------------
-
 void PsgViewer::BuildSearchableCache() {
     m_searchableTextCache.clear();
     for (const auto& group : m_psg.groups) {
@@ -747,9 +688,7 @@ void PsgViewer::BuildSearchableCache() {
             auto it = m_skillInfo.find(node.hash);
             if (it == m_skillInfo.end()) continue;
             std::string s = it->second.name;
-            // Format stats on demand in English (language-neutral search
-            // avoids rebuilding the index on language switch). Mirrors the
-            // tooltip's on-demand format path.
+            // The search looks in the English texts, whatever language the tooltips use.
             const Parsers::CsdFormatMap* englishMap = nullptr;
             {
                 auto itEn = m_statFormatsByLang.find("English");
@@ -780,22 +719,20 @@ void PsgViewer::BuildSearchableCache() {
 
 void PsgViewer::RebuildSearchMatches() {
     m_searchMatches.clear();
-    m_searchMatchSet.clear();
     m_searchIndex = -1;
     std::string needle = m_searchBuf;
     for (auto& c : needle) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-    if (needle.empty()) return;
-    for (const auto& group : m_psg.groups) {
-        for (const auto& node : group.nodes) {
-            auto it = m_searchableTextCache.find(node.hash);
-            if (it == m_searchableTextCache.end()) continue;
-            if (it->second.find(needle) != std::string::npos) {
-                m_searchMatches.push_back(node.hash);
-                m_searchMatchSet.insert(node.hash);
-            }
+    for (DrawNode& draw : m_drawNodes) {
+        draw.matchesSearch = needle.empty();
+        if (needle.empty()) continue;
+        const uint32_t hash = draw.node->hash;
+        auto it = m_searchableTextCache.find(hash);
+        if (it == m_searchableTextCache.end()) continue;
+        if (it->second.find(needle) != std::string::npos) {
+            draw.matchesSearch = true;
+            m_searchMatches.push_back(hash);
         }
     }
-    if (!m_searchMatches.empty()) m_searchIndex = 0;
 }
 
 void PsgViewer::NavigateNext() {
@@ -807,7 +744,7 @@ void PsgViewer::NavigateNext() {
 void PsgViewer::NavigatePrev() {
     if (m_searchMatches.empty()) return;
     int n = static_cast<int>(m_searchMatches.size());
-    m_searchIndex = (m_searchIndex - 1 + n) % n;
+    m_searchIndex = m_searchIndex <= 0 ? n - 1 : m_searchIndex - 1;
     PanToNode(m_searchMatches[m_searchIndex]);
 }
 
@@ -825,10 +762,6 @@ void PsgViewer::PanToNode(uint32_t nodeHash) {
     }
     m_selectedNodeHash = nodeHash;
 }
-
-// ---------------------------------------------------------------------------
-// DrawLoadingSpinner — centered spinner + dim overlay + status text
-// ---------------------------------------------------------------------------
 
 void PsgViewer::DrawLoadingSpinner(const char* statusText) {
     ImVec2 regionMin = ImGui::GetCursorScreenPos();
@@ -855,7 +788,6 @@ void PsgViewer::DrawLoadingSpinner(const char* statusText) {
     dl->AddText(ImVec2(center.x - textSize.x * 0.5f, center.y + radius + 12.0f),
                 IM_COL32(255, 255, 255, 255), statusText);
 
-    // Reserve the space in ImGui layout so subsequent widgets don't overlap.
     ImGui::Dummy(regionSize);
 }
 

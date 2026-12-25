@@ -1,218 +1,89 @@
-// Plugins/GGPKExplorer/core/ContentSearcher.cpp
 #include "ContentSearcher.h"
 #include "SearchQuery.h"
-#include "FileTypeDetector.h"
 #include "TextEncoding.h"
 #include "ExtractJob.h"
 #include "Index.h"
 #include <algorithm>
-#include <cctype>
-#include <iterator>
-#include <sstream>
-#include <unordered_set>
+#include <climits>
+#include <cstdint>
+#include <utility>
 
 namespace GGPKExp {
 
-// Convert raw file bytes to UTF-8 string using TextEncoding utility
-static std::string ConvertToUtf8(const std::vector<uint8_t>& data) {
-    if (data.empty()) return {};
-    auto encoding = DetectEncoding(data.data(), data.size());
-    return DecodeToUtf8(data.data(), data.size(), encoding);
+namespace {
+
+bool IsDatc64(const std::string& name) {
+    static const FileFilter filter("*.datc64");
+    return filter.Matches(name);
 }
+
+int ClampedCount(uint64_t count) {
+    return static_cast<int>((std::min)(count, static_cast<uint64_t>(INT_MAX)));
+}
+
+} // namespace
 
 ContentSearcher::~ContentSearcher() {
     CancelAndJoin();
 }
 
-bool ContentSearcher::IsDatc64(const std::string& name) const {
-    std::string lower = SearchToLower(name);
-    return lower.size() > 7 && lower.substr(lower.size() - 7) == ".datc64";
-}
-
-bool ContentSearcher::MatchesFilter(const std::string& name, const std::string& filters) const {
-    if (filters.empty() || filters == "*.*" || filters == "*") return true;
-    auto dot = name.rfind('.');
-    std::string ext = (dot != std::string::npos) ? SearchToLower(name.substr(dot)) : "";
-    std::string remaining = filters;
-    size_t pos = 0;
-    while (pos < remaining.size()) {
-        size_t space = remaining.find(' ', pos);
-        std::string mask = (space != std::string::npos) ? remaining.substr(pos, space - pos) : remaining.substr(pos);
-        pos = (space != std::string::npos) ? space + 1 : remaining.size();
-        if (mask.empty()) continue;
-        if (mask == "*.*" || mask == "*") return true;
-        auto maskDot = mask.rfind('.');
-        if (maskDot != std::string::npos) {
-            if (ext == SearchToLower(mask.substr(maskDot))) return true;
-        }
-    }
-    return false;
-}
-
-std::vector<ContentMatch> ContentSearcher::SearchInText(const std::string& text,
-                                                          const std::string& path,
-                                                          const SearchQuery& query) const {
-    std::vector<ContentMatch> matches;
-    if (!query.Valid()) return matches;   // a regex that does not compile matches nothing
-
-    if (query.IsRegex()) {
-        try {
-            // Note: MSVC std::regex does not support multiline flag.
-            // dotMatchesNewline is handled by searching full text instead of line-by-line.
-            const auto& re = query.Regex();
-
-            // Search line by line
-            std::istringstream stream(text);
-            std::string line;
-            int lineNum = 1;
-            while (std::getline(stream, line)) {
-                std::sregex_iterator it(line.begin(), line.end(), re);
-                std::sregex_iterator end;
-                for (; it != end; ++it) {
-                    ContentMatch m;
-                    m.fullPath = path;
-                    m.lineNumber = lineNum;
-                    m.lineText = line;
-                    m.matchStart = static_cast<int>(it->position());
-                    m.matchLength = static_cast<int>(it->length());
-                    matches.push_back(std::move(m));
-                }
-                lineNum++;
-            }
-        } catch (...) { /* a regex the matcher gives up on: what was found so far */ }
-        return matches;
-    }
-
-    // Normal / Extended mode
-    const std::string& needle = query.Needle();
-
-    std::istringstream stream(text);
-    std::string line;
-    int lineNum = 1;
-    while (std::getline(stream, line)) {
-        std::string lowered;
-        if (!query.MatchCase()) lowered = SearchToLower(line);
-        const std::string& haystack = query.MatchCase() ? line : lowered;
-        size_t pos = 0;
-        while ((pos = haystack.find(needle, pos)) != std::string::npos) {
-            bool match = true;
-            if (query.WholeWord())
-                match = IsWholeWordAt(haystack, pos, needle.size());
-            if (match) {
-                ContentMatch m;
-                m.fullPath = path;
-                m.lineNumber = lineNum;
-                m.lineText = line;
-                m.matchStart = static_cast<int>(pos);
-                m.matchLength = static_cast<int>(needle.size());
-                matches.push_back(std::move(m));
-            }
-            pos += needle.empty() ? 1 : needle.size();
-        }
-        lineNum++;
-    }
-    return matches;
-}
-
-std::string ContentSearcher::ReplaceInText(const std::string& text, const SearchQuery& q,
-                                             int& count) const {
-    count = 0;
-    if (!q.ReplacementValid()) return text;
-
-    const std::string& query = q.Query();
-    const std::string& replacement = q.Replacement();
-
-    if (q.IsRegex()) {
-        try {
-            const auto& re = q.Regex();
-
-            // Count matches first
-            auto it = std::sregex_iterator(text.begin(), text.end(), re);
-            auto end = std::sregex_iterator();
-            count = static_cast<int>(std::distance(it, end));
-
-            return std::regex_replace(text, re, replacement);
-        } catch (...) {
-            return text;
-        }
-    }
-
-    // Normal/Extended
-    const std::string& needle = q.Needle();
-    std::string lowered;
-    if (!q.MatchCase()) lowered = SearchToLower(text);
-    const std::string& haystackLower = q.MatchCase() ? text : lowered;
-    std::string output;
-    size_t pos = 0;
-    while (pos < text.size()) {
-        size_t found = haystackLower.find(needle, pos);
-        if (found == std::string::npos) {
-            output += text.substr(pos);
-            break;
-        }
-        if (q.WholeWord() && !IsWholeWordAt(haystackLower, found, needle.size())) {
-            output += text[pos];
-            pos++;
-            continue;
-        }
-        output += text.substr(pos, found - pos);
-        output += replacement;
-        pos = found + query.size();
-        count++;
-    }
-    return output;
-}
-
-// ---------------------------------------------------------------------------
-// Jobs: start, cancel, results
-// ---------------------------------------------------------------------------
-
-void ContentSearcher::StartFind(const SearchOptions& opts, VirtualTree* tree, GGPKManager* mgr,
+bool ContentSearcher::StartFind(const SearchOptions& opts, VirtualTree* tree, GGPKManager* mgr,
                                  DatSearcher* datSearcher, DatSchema* schema) {
-    Launch(&ContentSearcher::FindWorker, opts, tree, mgr, datSearcher, schema);
+    return Launch(false, [this, opts] { FindWorker(opts); }, tree, mgr, datSearcher, schema);
 }
 
-void ContentSearcher::StartReplace(const SearchOptions& opts, VirtualTree* tree, GGPKManager* mgr,
+bool ContentSearcher::StartReplace(const SearchOptions& opts, VirtualTree* tree, GGPKManager* mgr,
                                     DatSearcher* datSearcher, DatSchema* schema) {
-    Launch(&ContentSearcher::ReplaceWorker, opts, tree, mgr, datSearcher, schema);
+    return Launch(true, [this, opts] { WriteWorker([&](ReplaceOutcome& outcome) { Replace(opts, outcome); }); },
+                  tree, mgr, datSearcher, schema);
 }
 
-bool ContentSearcher::Launch(void (ContentSearcher::*body)(SearchOptions), const SearchOptions& opts,
-                             VirtualTree* tree, GGPKManager* mgr, DatSearcher* datSearcher, DatSchema* schema) {
+bool ContentSearcher::StartApply(std::vector<ReplacementPreview> previews, GGPKManager* mgr,
+                                  DatSearcher* datSearcher, DatSchema* schema) {
+    return Launch(true, [this, previews = std::move(previews)] {
+        WriteWorker([&](ReplaceOutcome& outcome) { Apply(previews, outcome); });
+    }, nullptr, mgr, datSearcher, schema);
+}
+
+bool ContentSearcher::Launch(bool writes, std::function<void()> work, VirtualTree* tree, GGPKManager* mgr,
+                             DatSearcher* datSearcher, DatSchema* schema) {
+    if (IsReplaceRunning()) return false;
     CancelAndJoin();
 
     m_tree = tree;
     m_mgr = mgr;
     m_datSearcher = datSearcher;
     m_schema = schema;
+    m_replacing = writes;
     m_cancel.store(false);
     m_running.store(true);
     m_progress.store(0.0f);
     {
         std::lock_guard<std::mutex> lock(m_resultMutex);
-        if (body == &ContentSearcher::FindWorker) {
-            m_result = SearchResult{};
-        } else {
+        if (writes) {
             m_replaceOutcome = ReplaceOutcome{};
             m_replaceOutcomeReady = false;
+        } else {
+            m_result = SearchResult{};
+            m_resultReady = false;
         }
     }
 
     try {
-        m_worker = std::thread(body, this, opts);
-        return true;
+        m_worker = std::thread(std::move(work));
     } catch (...) {
         std::lock_guard<std::mutex> lock(m_resultMutex);
-        if (body == &ContentSearcher::FindWorker) {
-            m_result.completed = true;
-            m_result.error = "could not start the search";
-        } else {
+        if (writes) {
             m_replaceOutcome.error = "could not start the replace";
             m_replaceOutcomeReady = true;
+        } else {
+            m_result.completed = true;
+            m_result.error = "could not start the search";
+            m_resultReady = true;
         }
         m_running.store(false);
-        return false;
     }
+    return true;
 }
 
 void ContentSearcher::Cancel() {
@@ -224,21 +95,23 @@ void ContentSearcher::CancelAndJoin() {
     if (m_worker.joinable()) m_worker.join();
 }
 
-SearchResult ContentSearcher::GetResult() {
+bool ContentSearcher::TakeResult(SearchResult& out) {
     std::lock_guard<std::mutex> lock(m_resultMutex);
-    return m_result;
+    if (!m_resultReady) return false;
+    out = std::exchange(m_result, SearchResult{});
+    m_resultReady = false;
+    return true;
 }
 
 bool ContentSearcher::TakeReplaceOutcome(ReplaceOutcome& out) {
     std::lock_guard<std::mutex> lock(m_resultMutex);
     if (!m_replaceOutcomeReady) return false;
-    out = std::move(m_replaceOutcome);
-    m_replaceOutcome = ReplaceOutcome{};
+    out = std::exchange(m_replaceOutcome, ReplaceOutcome{});
     m_replaceOutcomeReady = false;
     return true;
 }
 
-void ContentSearcher::FindWorker(SearchOptions opts) {
+void ContentSearcher::FindWorker(const SearchOptions& opts) {
     SearchResult result;
     try {
         Find(opts, result);
@@ -255,14 +128,15 @@ void ContentSearcher::FindWorker(SearchOptions opts) {
     {
         std::lock_guard<std::mutex> lock(m_resultMutex);
         m_result = std::move(result);
+        m_resultReady = true;
     }
     m_running.store(false);
 }
 
-void ContentSearcher::ReplaceWorker(SearchOptions opts) {
+void ContentSearcher::WriteWorker(const std::function<void(ReplaceOutcome&)>& write) {
     ReplaceOutcome outcome;
     try {
-        Replace(opts, outcome);
+        write(outcome);
     } catch (const std::exception& ex) {
         outcome.error = ex.what();
     } catch (...) {
@@ -277,72 +151,48 @@ void ContentSearcher::ReplaceWorker(SearchOptions opts) {
     m_running.store(false);
 }
 
-// ---------------------------------------------------------------------------
-// The files of the scope
-// ---------------------------------------------------------------------------
-
-std::vector<ContentSearcher::ScopeFile> ContentSearcher::CollectFiles(const SearchOptions& opts,
-                                                                      bool directChildrenRule) const {
-    // Via internal tree walk (ignores expansion state). Each file once, even when the
-    // selection names a folder and something inside it.
+// Whatever is expanded, each file once. The filter picks among the files found in folders; one the
+// user selected itself is taken without it. Left out: files over MAX_FILE_SIZE, and tables that can
+// never match (no text column, or not in the schema), which would be read for nothing.
+std::vector<ContentSearcher::ScopeFile> ContentSearcher::CollectFiles(const SearchOptions& opts) const {
     std::vector<ScopeFile> files;
-    std::unordered_set<const void*> seen;
-    auto collect = [&](const std::string& scopePath) {
-        m_tree->ForEachFileUnder(scopePath, [&](const std::string& fullPath, const std::string& name,
-                                                  int64_t fileSize, void* nodePtr) {
-            if (!nodePtr) return;
-            if (!MatchesFilter(name, opts.filters)) return;
-            if (fileSize > static_cast<int64_t>(MAX_FILE_SIZE)) return;
-            if (directChildrenRule && !opts.inSubFolders) {
-                // Only direct children: no '/' after scope+'/' (a file scope is itself)
-                if (fullPath.size() > scopePath.size() &&
-                    fullPath.find('/', scopePath.size() + 1) != std::string::npos)
-                    return;
-            }
-            if (!seen.insert(nodePtr).second) return;
-            files.push_back({ &fullPath, &name, static_cast<GGPK::FileRecord*>(nodePtr) });
+    const FileFilter filter(opts.filters);
+    const SearchScope scope(opts);
+    size_t visited = 0;
+    for (const std::string& root : scope.Roots()) {
+        const bool finished = m_tree->Walk(root, [&](const FileEntry& entry) {
+            if ((++visited & 0x3FF) == 0 && m_cancel.load(std::memory_order_relaxed)) return false;
+            if (!entry.nodePtr || entry.Size() > MAX_FILE_SIZE) return true;
+            if (!filter.Matches(entry.name) && !scope.IsSelected(entry.fullPath)) return true;
+            if (!scope.Contains(entry.fullPath)) return true;
+            if (IsDatc64(entry.name) && m_datSearcher && m_schema && !DatSearcher::SearchableTable(entry.fullPath, m_schema))
+                return true;
+            files.push_back({ &entry.fullPath, &entry.name, static_cast<GGPK::FileRecord*>(entry.nodePtr) });
+            return true;
         });
-    };
-
-    if (opts.scopePaths.empty()) {
-        // Search entire tree
-        collect("");
-    } else {
-        for (const auto& scope : opts.scopePaths)
-            collect(scope);
+        if (!finished) break;
     }
     return files;
 }
 
-// A .datc64 searched through the schema whose table has no string column (or is not in the
-// schema) can never match: it is not read at all.
-bool ContentSearcher::SkipUnreadDat(const ScopeFile& file) const {
-    return IsDatc64(*file.name) && m_datSearcher && m_schema &&
-           DatSearcher::SearchableTable(*file.path, m_schema) == nullptr;
-}
-
-// ---------------------------------------------------------------------------
-// Find
-// ---------------------------------------------------------------------------
-
 void ContentSearcher::Find(const SearchOptions& opts, SearchResult& result) {
+    result.completed = true;
     GGPK::Index* index = m_mgr ? m_mgr->GetIndex() : nullptr;
-    if (!m_tree || !index || opts.query.empty()) {
-        result.completed = true;
+    if (!m_tree || !index || opts.query.empty()) return;
+
+    const SearchQuery query(opts);
+    if (!query.Valid()) {
+        result.error = query.Error();
         return;
     }
-
-    const SearchQuery query(opts);   // once per search (compiled regex, lowered needle)
-    std::vector<ScopeFile> files = CollectFiles(opts, true);
-    files.erase(std::remove_if(files.begin(), files.end(),
-                               [&](const ScopeFile& f) { return SkipUnreadDat(f); }),
-                files.end());
+    const std::vector<ScopeFile> files = CollectFiles(opts);
     std::vector<GGPK::FileRecord*> records;
     records.reserve(files.size());
     for (const auto& f : files) records.push_back(f.record);
 
-    const size_t total = files.size();
     std::atomic<size_t> done{0};
+    std::atomic<size_t> stored{0};   // matches in `found`, at most kMaxMatches
+    std::atomic<uint64_t> totalMatches{0}, totalFiles{0};
     std::mutex foundMutex;
     std::vector<std::pair<size_t, FileSearchResult>> found;
 
@@ -355,65 +205,87 @@ void ContentSearcher::Find(const SearchOptions& opts, SearchResult& result) {
                 try {
                     const ScopeFile& f = files[position];
                     FileSearchResult fsr;
-                    fsr.fullPath = *f.path;
-                    bool any = false;
                     if (IsDatc64(*f.name) && m_datSearcher && m_schema) {
                         fsr.isDatc64 = true;
-                        fsr.datMatches = m_datSearcher->SearchInDat(*f.path, bytes, query, m_schema);
-                        any = !fsr.datMatches.empty();
+                        fsr.datMatches = m_datSearcher->SearchInDat(*f.path, bytes, query, m_schema, fsr.totalMatches);
                     } else {
-                        // Treat as text
-                        std::string text = ConvertToUtf8(bytes);
-                        fsr.contentMatches = SearchInText(text, *f.path, query);
-                        any = !fsr.contentMatches.empty();
+                        const TextEncoding encoding = DetectEncoding(bytes.data(), bytes.size());
+                        fsr.contentMatches = FindInText(DecodeToUtf8(bytes.data(), bytes.size(), encoding), query,
+                                                        fsr.totalMatches, &m_cancel);
                     }
-                    if (any) {
-                        std::lock_guard<std::mutex> lock(foundMutex);
-                        found.emplace_back(position, std::move(fsr));
+                    if (fsr.totalMatches > 0) {
+                        totalMatches.fetch_add(static_cast<uint64_t>(fsr.totalMatches));
+                        totalFiles.fetch_add(1);
+                        const size_t listed = fsr.contentMatches.size() + fsr.datMatches.size();
+                        const size_t before = stored.fetch_add(listed);
+                        if (before < kMaxMatches) {
+                            const size_t room = kMaxMatches - before;
+                            if (fsr.contentMatches.size() > room) fsr.contentMatches.resize(room);
+                            if (fsr.datMatches.size() > room) fsr.datMatches.resize(room);
+                            fsr.fullPath = *f.path;
+                            std::lock_guard<std::mutex> lock(foundMutex);
+                            found.emplace_back(position, std::move(fsr));
+                        }
                     }
                 } catch (...) {
                     // One file the search could not handle (memory): the others go on.
                 }
             }
             const size_t d = done.fetch_add(1) + 1;
-            m_progress.store(static_cast<float>(d) / static_cast<float>(total));
+            m_progress.store(static_cast<float>(d) / static_cast<float>(files.size()));
         },
         &m_cancel, readOptions);
 
     std::sort(found.begin(), found.end(),
               [](const auto& a, const auto& b) { return a.first < b.first; });
-    for (auto& [position, fsr] : found) {
-        (void)position;
-        result.totalMatches += static_cast<int>(fsr.isDatc64 ? fsr.datMatches.size() : fsr.contentMatches.size());
-        result.totalFiles++;
-        result.fileResults.push_back(std::move(fsr));
+    uint64_t listed = 0;
+    result.fileResults.reserve(found.size());
+    for (auto& entry : found) {
+        listed += entry.second.contentMatches.size() + entry.second.datMatches.size();
+        result.fileResults.push_back(std::move(entry.second));
     }
+    result.totalMatches = ClampedCount(totalMatches);
+    result.totalFiles = ClampedCount(totalFiles);
+    result.truncated = listed < totalMatches;
     result.cancelled = read.cancelled || m_cancel.load();
     result.completed = !result.cancelled;
 }
-
-// ---------------------------------------------------------------------------
-// Replace — text files rewritten, datc64 matches collected as previews
-// ---------------------------------------------------------------------------
 
 void ContentSearcher::Replace(const SearchOptions& opts, ReplaceOutcome& outcome) {
     GGPK::Index* index = m_mgr ? m_mgr->GetIndex() : nullptr;
     if (!m_tree || !index || opts.query.empty()) return;
 
     const SearchQuery query(opts);
-    std::vector<ScopeFile> files = CollectFiles(opts, false);
-    files.erase(std::remove_if(files.begin(), files.end(),
-                               [&](const ScopeFile& f) { return SkipUnreadDat(f); }),
-                files.end());
+    if (!query.ReplacementValid()) {
+        outcome.error = query.Error();
+        return;
+    }
+    const std::vector<ScopeFile> files = CollectFiles(opts);
     std::vector<GGPK::FileRecord*> records;
     records.reserve(files.size());
     for (const auto& f : files) records.push_back(f.record);
 
-    const size_t total = files.size();
     size_t done = 0;
     std::vector<std::pair<size_t, ReplaceResult>> replaced;
     std::vector<std::pair<size_t, ReplacementPreview>> previews;
     std::vector<std::pair<size_t, std::string>> writeErrors;
+
+    // A text file: false with `why` when it holds a match but could not be rewritten.
+    auto rewrite = [&](size_t position, const std::vector<uint8_t>& data, std::string& why) {
+        const TextEncoding encoding = DetectEncoding(data.data(), data.size());
+        int count = 0;
+        const std::string text = query.Replace(DecodeToUtf8(data.data(), data.size(), encoding), count, &m_cancel);
+        if (count == 0) return true;
+        if (!IsLosslessText(data.data(), data.size(), encoding)) {
+            why = "not a text file";
+            return false;
+        }
+        const std::vector<uint8_t> newData = EncodeFromUtf8(text, encoding, HasBom(data.data(), data.size()));
+        if (newData == data) return true;   // replaced by the same text
+        if (!m_mgr->WriteFile(files[position].record, newData, &why)) return false;
+        replaced.emplace_back(position, ReplaceResult{ *files[position].path, count, static_cast<int64_t>(newData.size()) });
+        return true;
+    };
 
     // Sink calls one at a time (serializeSink): the writes go into the archive in bundle
     // order, and the lists need no lock. Decoding still runs on several readers.
@@ -424,50 +296,70 @@ void ContentSearcher::Replace(const SearchOptions& opts, ReplaceOutcome& outcome
         [&](size_t position, GGPK::FileRecord* /*record*/, std::vector<uint8_t>&& data, const std::string* error) {
             const ScopeFile& f = files[position];
             if (!error && !data.empty()) {
+                std::string why;
+                bool ok = true;
                 try {
                     if (IsDatc64(*f.name) && m_datSearcher && m_schema) {
                         auto preview = m_datSearcher->BuildPreview(*f.path, data, query, m_schema);
                         if (!preview.entries.empty())
                             previews.emplace_back(position, std::move(preview));
                     } else {
-                        auto encoding = DetectEncoding(data.data(), data.size());
-                        bool hasBom = false;
-                        if (data.size() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
-                            hasBom = true;
-                        else if (data.size() >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)))
-                            hasBom = true;
-
-                        std::string text = DecodeToUtf8(data.data(), data.size(), encoding);
-                        int count = 0;
-                        std::string replacedText = ReplaceInText(text, query, count);
-                        if (count > 0) {
-                            auto newData = EncodeFromUtf8(replacedText, encoding, hasBom);
-                            std::string why;
-                            if (m_mgr->WriteFile(f.record, newData, &why))
-                                replaced.emplace_back(position, ReplaceResult{ *f.path, count });
-                            else
-                                writeErrors.emplace_back(position, *f.path + ": " + why);
-                        }
+                        ok = rewrite(position, data, why);
                     }
                 } catch (const std::exception& ex) {
-                    writeErrors.emplace_back(position, *f.path + ": " + ex.what());
+                    ok = false;
+                    why = ex.what();
                 } catch (...) {
-                    writeErrors.emplace_back(position, *f.path + ": unknown error");
+                    ok = false;
+                    why = "unknown error";
                 }
+                if (!ok) writeErrors.emplace_back(position, *f.path + ": " + why);
             }
             ++done;
-            m_progress.store(static_cast<float>(done) / static_cast<float>(total));
+            m_progress.store(static_cast<float>(done) / static_cast<float>(files.size()));
         },
         &m_cancel, readOptions);
 
-    auto byPosition = [](const auto& a, const auto& b) { return a.first < b.first; };
-    std::sort(replaced.begin(), replaced.end(), byPosition);
-    std::sort(previews.begin(), previews.end(), byPosition);
-    std::sort(writeErrors.begin(), writeErrors.end(), byPosition);
-    for (auto& [position, r] : replaced) { (void)position; outcome.replaced.push_back(std::move(r)); }
-    for (auto& [position, p] : previews) { (void)position; outcome.datPreviews.push_back(std::move(p)); }
-    for (auto& [position, e] : writeErrors) { (void)position; outcome.writeErrors.push_back(std::move(e)); }
+    auto inTreeOrder = [](auto& from, auto& to) {
+        std::sort(from.begin(), from.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (auto& entry : from) to.push_back(std::move(entry.second));
+    };
+    inTreeOrder(replaced, outcome.replaced);
+    inTreeOrder(previews, outcome.datPreviews);
+    inTreeOrder(writeErrors, outcome.writeErrors);
     outcome.cancelled = read.cancelled || m_cancel.load();
+}
+
+void ContentSearcher::Apply(const std::vector<ReplacementPreview>& previews, ReplaceOutcome& outcome) {
+    for (size_t i = 0; i < previews.size(); ++i) {
+        if (m_cancel.load()) {
+            outcome.cancelled = true;
+            return;
+        }
+        m_progress.store(static_cast<float>(i) / static_cast<float>(previews.size()));
+
+        const ReplacementPreview& preview = previews[i];
+        std::string why;
+        try {
+            // The file by its path in the index (also inside a folder that is closed in the tree)
+            void* const node = m_mgr->FindNodeByPath(preview.fullPath);
+            const auto data = m_mgr->ReadFile(node);
+            if (!data) {
+                why = data.error;
+            } else {
+                int applied = 0;
+                const std::vector<uint8_t> changed = m_datSearcher->ApplyReplacements(
+                    data.value, preview, m_schema, ExtractTableName(preview.fullPath), &applied, &why);
+                if (applied > 0 && m_mgr->WriteFile(node, changed, &why)) {
+                    outcome.replaced.push_back({ preview.fullPath, applied, static_cast<int64_t>(changed.size()) });
+                    continue;
+                }
+            }
+        } catch (const std::exception& ex) {
+            why = ex.what();
+        }
+        outcome.writeErrors.push_back(preview.fullPath + ": " + why);
+    }
 }
 
 } // namespace GGPKExp

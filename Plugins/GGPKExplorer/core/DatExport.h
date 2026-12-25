@@ -1,6 +1,6 @@
 #pragma once
-#include "DatParser.h"   // CellValue, CellArray, DatFile, ColumnDef, ColumnType, helpers
-#include "DatSchema.h"   // SchemaTable, DatSchema
+#include "DatParser.h"
+#include "DatSchema.h"
 #include "../lib/json.hpp"
 #include <filesystem>
 #include <string>
@@ -8,31 +8,29 @@
 
 namespace GGPKExp::DatExport {
 
-// Stringify one decoded cell as plain text (hash columns -> hex). Recurses for arrays.
+// One decoded cell as plain text for the table view: hash columns in hex, floats with four
+// decimals, an array as "[a, b]".
 std::string CellToString(const CellValue& v, const ColumnDef* col);
 
-// Convert one decoded cell to JSON (hash columns -> hex string when isHash true).
+// The same with floats in the shortest form that reads back to the same bits (a CSV cell).
+std::string CellToExactText(const CellValue& v, const ColumnDef* col);
+
+// One decoded scalar cell as JSON (an array gives null): an integer of a hash column (`isHash`) as
+// hex text, a missing value and the text "null" (DecodeCell's form of the null marker) as null.
 nlohmann::json CellValueToJson(const CellValue& v, bool isHash);
 
-// Decode every row of a parsed DAT against a schema table.
 std::vector<std::vector<CellValue>> DecodeRows(const DatFile& dat, const SchemaTable& table);
 
-// Write decoded rows as CSV / JSON. Returns false on file-open / I/O failure.
+// Write decoded rows as CSV / JSON (UTF-8, CRLF line ends). False on a file-open or I/O
+// failure (a full disk); a partly written file is removed.
 bool WriteCsv(const std::filesystem::path& out, const DatFile& dat,
               const SchemaTable& table, const std::vector<std::vector<CellValue>>& rows);
 bool WriteJson(const std::filesystem::path& out, const DatFile& dat,
                const SchemaTable& table, const std::vector<std::vector<CellValue>>& rows);
 
-// One-shot: parse bytes -> resolve schema table by name -> decode -> write.
-// On failure sets *err (when non-null). A "no schema for <table>" message is the
-// signal the batch exporter treats as a skip rather than a hard failure.
-bool ConvertBytesToCsv(const std::vector<uint8_t>& bytes, const std::string& tableName,
-                       const DatSchema& schema, const std::filesystem::path& out, std::string* err);
-bool ConvertBytesToJson(const std::vector<uint8_t>& bytes, const std::string& tableName,
-                        const DatSchema& schema, const std::filesystem::path& out, std::string* err);
-
-// The same conversions into memory: `out` holds exactly the bytes the file forms write
-// (Save As converts on a pool of threads and writes with one writer). Same errors.
+// The bytes WriteCsv / WriteJson write, from the bytes of a DAT file (Save As converts on a pool of
+// threads and writes with its own writers). False sets *err (when non-null); SaveAsExporter counts
+// an error that starts with "no schema" as a skipped file, not a failed one.
 bool ConvertBytesToCsvBytes(const std::vector<uint8_t>& bytes, const std::string& tableName,
                             const DatSchema& schema, std::vector<uint8_t>& out, std::string* err);
 bool ConvertBytesToJsonBytes(const std::vector<uint8_t>& bytes, const std::string& tableName,

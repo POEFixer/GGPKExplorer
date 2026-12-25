@@ -3,7 +3,6 @@
 #include <string>
 #include <vector>
 #include <cstdint>
-#include <imgui.h>
 #include "../core/parsers/MatTableParser.h"
 
 namespace GGPKExp {
@@ -18,23 +17,23 @@ private:
     Parsers::MatTableData m_tableData;
     std::string m_filename;
 
-    // -------------------- Section 1: mats --------------------
+    // Section 1
     char m_matsSearch[128] = {};
     std::vector<int> m_matsFiltered;          // indices into m_tableData.mats
     bool m_matsDirty = true;
-    int m_matsSortCol = 0;
-    ImGuiSortDirection m_matsSortDir = ImGuiSortDirection_Ascending;
+    bool m_matsUnsorted = true;               // the filter was rebuilt: file order, not the header's
 
-    // -------------------- Section 2: combos --------------------
+    // Section 2
     char m_combosSearch[128] = {};
     std::vector<int> m_combosFiltered;        // indices into m_tableData.combos
     bool m_combosDirty = true;
-    int m_combosSortCol = 0;
-    ImGuiSortDirection m_combosSortDir = ImGuiSortDirection_Ascending;
-    bool m_hideNullCombos = true;              // hide paramCount == 0 markers
+    bool m_combosUnsorted = true;
+    bool m_hideNullCombos = true;              // null markers: paramCount == 0
 
     void RebuildMatsFilter();
     void RebuildCombosFilter();
+    void SortMats(int column, bool ascending);
+    void SortCombos(int column, bool ascending);
 
     void RenderOverview();
     void RenderMatsTab();

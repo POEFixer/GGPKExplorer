@@ -1,145 +1,153 @@
 #include "GgpkTreePicker.h"
+#include "../FileRefPath.h"
+#include "../InputTextString.h"
+#include "../../ui/DialogWindow.h"
 #include "../../core/GGPKManager.h"
-#include "../../core/VirtualTree.h"
 #include <imgui.h>
 #include <cfloat>
-#include <cctype>
+#include <chrono>
 
 namespace GGPKExp {
 
-// -----------------------------------------------------------------------------
-// Phase 5 / T17 — reusable tree picker. See header for contract.
-//
-// Lookup note: VirtualTree::ForEachFileUnder uses a void-returning visitor
-// (no early-termination via bool). Once the user clicks a file we must set
-// m_open=false and let the loop finish naturally; we also stop appending to
-// the visible list by short-circuiting with m_open check.
-// -----------------------------------------------------------------------------
+void ArchiveFileList::Collect(const GGPKManager* manager, const std::vector<std::string>& extensions)
+{
+    if (extensions == m_extensions) return;
+    Clear();
+    if (!manager || extensions.empty()) return;
 
-namespace {
-
-std::string ToLowerAscii(const std::string& s) {
-    std::string o;
-    o.reserve(s.size());
-    for (unsigned char c : s) {
-        o.push_back(static_cast<char>(std::tolower(c)));
-    }
-    return o;
+    m_extensions = extensions;
+    m_future = std::async(std::launch::async, [this, manager, extensions]() {
+        std::vector<const std::string*> files;
+        manager->ForEachFile([&](const std::string& fullPath, int64_t /*size*/, void* /*nodePtr*/) {
+            if (FileRefPath::MatchesAny(fullPath, extensions)) files.push_back(&fullPath);
+            return !m_cancel.load(std::memory_order_relaxed);
+        });
+        return files;
+    });
 }
 
-} // namespace
-
-void GgpkTreePicker::Open(GGPKManager* manager,
-                          VirtualTree* tree,
-                          const std::string& filterExt,
-                          const std::vector<std::string>& filterExts,
-                          std::function<void(const std::string&)> onSelect)
+void ArchiveFileList::Clear()
 {
-    m_manager = manager;
-    m_tree = tree;
-    m_filter = filterExt;
-    m_filters = filterExts;
+    if (m_future.valid()) {
+        m_cancel.store(true);
+        m_future.wait();
+        m_future = {};
+    }
+    m_cancel.store(false);
+    m_extensions.clear();
+    m_files.clear();
+}
+
+bool ArchiveFileList::Ready()
+{
+    if (m_future.valid()) {
+        if (m_future.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        m_files = m_future.get();
+    }
+    return !m_extensions.empty();
+}
+
+void ArchivePathSearch::Search(const std::string& needle)
+{
+    if (needle == m_needle) return;
+    if (!m_needle.empty() && needle.find(m_needle) != std::string::npos) {
+        m_left.erase(m_left.begin(), m_left.begin() + static_cast<ptrdiff_t>(m_nextLeft));
+        m_found.insert(m_found.end(), m_left.begin(), m_left.end());
+        m_left = std::move(m_found);
+    } else {
+        m_left.clear();
+        m_nextFile = 0;
+    }
+    m_nextLeft = 0;
+    m_found.clear();
+    m_needle = needle;
+}
+
+bool ArchivePathSearch::Run(const std::vector<const std::string*>& files, size_t limit, double milliseconds)
+{
+    if (m_needle.empty()) return true;
+    const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double, std::milli>(milliseconds);
+    for (size_t seen = 1; m_found.size() < limit; ++seen) {
+        const std::string* path = nullptr;
+        if (m_nextLeft < m_left.size()) path = m_left[m_nextLeft++];
+        else if (m_nextFile < files.size()) path = files[m_nextFile++];
+        else break;
+        if (FileRefPath::ContainsNoCase(*path, m_needle)) m_found.push_back(path);
+        if (seen % 1024 == 0 && std::chrono::steady_clock::now() >= end) return false;
+    }
+    return true;
+}
+
+void GgpkTreePicker::Open(ArchiveFileList* files, std::function<void(const std::string&)> onSelect)
+{
+    Close();
+    m_files = files;
     m_onSelect = std::move(onSelect);
     m_open = true;
-    m_openRequested = true;
-    m_searchBuf[0] = '\0';
 }
 
-void GgpkTreePicker::Open(VirtualTree* tree,
-                          const std::string& filterExt,
-                          const std::vector<std::string>& filterExts,
-                          std::function<void(const std::string&)> onSelect)
+void GgpkTreePicker::Close()
 {
-    // Legacy overload — loose-file coverage only. Delegates to the full
-    // overload with a null manager.
-    Open(nullptr, tree, filterExt, filterExts, std::move(onSelect));
+    m_files = nullptr;
+    m_onSelect = nullptr;
+    m_open = false;
+    m_search.clear();
+    m_filter.Clear();
 }
 
-bool GgpkTreePicker::ExtensionMatches(const std::string& pathLower) const
+// False while files are still being looked at.
+bool GgpkTreePicker::UpdateFilter()
 {
-    if (m_filter.empty() && m_filters.empty()) return true;
-    if (!m_filter.empty()) {
-        const auto& ext = m_filter;
-        if (pathLower.size() >= ext.size() &&
-            pathLower.compare(pathLower.size() - ext.size(), ext.size(), ext) == 0)
-        {
-            return true;
-        }
-    }
-    for (const auto& ext : m_filters) {
-        if (pathLower.size() >= ext.size() &&
-            pathLower.compare(pathLower.size() - ext.size(), ext.size(), ext) == 0)
-        {
-            return true;
-        }
-    }
-    return false;
+    if (m_search.empty() || ImGui::GetTime() - m_lastTypeTime >= 0.15) m_filter.Search(FileRefPath::LowerCopy(m_search));
+    return m_filter.Run(m_files->Files());
 }
 
 void GgpkTreePicker::Render()
 {
     if (!m_open) return;
 
-    if (m_openRequested) {
-        ImGui::OpenPopup("Browse GGPK");
-        m_openRequested = false;
-    }
-    ImGui::SetNextWindowSize(ImVec2(700.0f, 500.0f), ImGuiCond_Appearing);
-
     bool stayOpen = true;
-    if (ImGui::BeginPopupModal("Browse GGPK", &stayOpen)) {
+    const std::string* chosen = nullptr;
+    if (BeginDialogWindow("Browse GGPK", &stayOpen, 44.0f, 31.0f)) {
         ImGui::SetNextItemWidth(-FLT_MIN);
-        ImGui::InputTextWithHint("##search", "Filter by substring...",
-                                 m_searchBuf, sizeof(m_searchBuf));
-
-        const std::string needle = ToLowerAscii(m_searchBuf);
+        if (ImGui::IsWindowAppearing()) ImGui::SetKeyboardFocusHere();
+        if (InputTextStringWithHint("##search", "Filter by substring...", m_search)) m_lastTypeTime = ImGui::GetTime();
 
         const float footerH = ImGui::GetFrameHeightWithSpacing() + 8.0f;
         ImGui::BeginChild("##tree_files", ImVec2(0, -footerH), true);
-
-        // Prefer GGPKManager enumeration (bundle-aware, ~hundreds of
-        // thousands of paths). Fall back to VirtualTree for callers that
-        // only wired the loose-file tree.
-        auto drawRow = [&](const std::string& fullPath) {
-            if (!m_open) return;
-            const std::string lp = ToLowerAscii(fullPath);
-            if (!ExtensionMatches(lp)) return;
-            if (!needle.empty() && lp.find(needle) == std::string::npos) return;
-
-            ImGui::PushID(fullPath.c_str());
-            if (ImGui::Selectable(fullPath.c_str())) {
-                if (m_onSelect) m_onSelect(fullPath);
-                m_open = false;
-                ImGui::CloseCurrentPopup();
+        int shown = 0;
+        bool searched = true;
+        if (m_files->Ready()) {
+            searched = UpdateFilter();
+            const auto& files = m_filter.Needle().empty() ? m_files->Files() : m_filter.Found();
+            shown = static_cast<int>(files.size());
+            ImGuiListClipper clipper;
+            clipper.Begin(shown);
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(files[static_cast<size_t>(i)]->c_str())) chosen = files[static_cast<size_t>(i)];
+                    ImGui::PopID();
+                }
             }
-            ImGui::PopID();
-        };
-
-        if (m_manager) {
-            m_manager->ForEachFile(
-                [&](const std::string& fullPath, int64_t /*fileSize*/, void* /*nodePtr*/) {
-                    drawRow(fullPath);
-                });
-        } else if (m_tree) {
-            m_tree->ForEachFileUnder("",
-                [&](const std::string& fullPath, const std::string& /*name*/,
-                    int64_t /*fileSize*/, void* /*nodePtr*/) {
-                    drawRow(fullPath);
-                });
+        } else {
+            ImGui::TextDisabled("Collecting the archive's files...");
         }
-
         ImGui::EndChild();
 
-        if (ImGui::Button("Cancel")) {
-            m_open = false;
-            ImGui::CloseCurrentPopup();
-        }
-
-        ImGui::EndPopup();
+        if (ImGui::Button("Cancel")) stayOpen = false;
+        ImGui::SameLine();
+        ImGui::TextDisabled(searched ? "%d files" : "%d files, searching...", shown);
+        EndDialogWindow();
     }
 
-    if (!stayOpen) {
-        m_open = false;
+    if (chosen) {
+        const auto onSelect = std::move(m_onSelect);
+        const std::string path = *chosen;
+        Close();
+        if (onSelect) onSelect(path);
+    } else if (!stayOpen) {
+        Close();
     }
 }
 

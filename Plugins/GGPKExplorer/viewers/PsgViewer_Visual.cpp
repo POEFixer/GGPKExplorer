@@ -6,14 +6,7 @@
 
 namespace GGPKExp {
 
-// Base node RENDER radii at zoom=1.0. Icons rendered as circles.
-static constexpr float kBaseRadiusSmall    = 36.0f;
-static constexpr float kBaseRadiusNotable  = 54.0f;
-static constexpr float kBaseRadiusRoot     = 72.0f;
-static constexpr float kBaseRadiusJewel    = 42.0f;
-
 void PsgViewer::RenderVisual() {
-    // Drive state machine; render spinner while the worker runs.
     if (PollLoadState()) {
         DrawLoadingSpinner("Loading skill tree...");
         return;
@@ -27,12 +20,10 @@ void PsgViewer::RenderVisual() {
         return;
     }
 
-    // --- Toolbar ---
     if (ImGui::Button("Fit")) {
         m_needsFit = true;
     }
 
-    // Class selector — picks which class's ascendancy subtree to reveal.
     ImGui::SameLine();
     ImGui::SetNextItemWidth(160.0f);
     const char* selectedLabel = "No lines";
@@ -61,9 +52,7 @@ void PsgViewer::RenderVisual() {
         ImGui::EndCombo();
     }
 
-    // Language selector for stat descriptions. Populated from
-    // m_availableLangs (English first, rest alphabetical). Hidden if no
-    // languages available yet (pre-load or broken CSDs).
+    // The language of the stat texts
     if (!m_availableLangs.empty()) {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(140.0f);
@@ -85,7 +74,6 @@ void PsgViewer::RenderVisual() {
         }
     }
 
-    // --- Search UI ---
     ImGui::SameLine();
     ImGui::SetNextItemWidth(220.0f);
     if (ImGui::InputTextWithHint("##psg_search", "Search nodes (name or stat)...",
@@ -103,6 +91,8 @@ void PsgViewer::RenderVisual() {
         ImGui::TextDisabled(" ");
     } else if (m_searchMatches.empty()) {
         ImGui::TextColored(ImVec4(0.9f, 0.4f, 0.4f, 1.0f), "no matches");
+    } else if (m_searchIndex < 0) {
+        ImGui::Text("%d matches", static_cast<int>(m_searchMatches.size()));
     } else {
         ImGui::Text("%d/%d", m_searchIndex + 1, static_cast<int>(m_searchMatches.size()));
     }
@@ -116,7 +106,6 @@ void PsgViewer::RenderVisual() {
     ImGui::SameLine();
     ImGui::TextDisabled("| RMB/LMB drag to pan, Scroll to zoom, Hold Ctrl for details");
 
-    // --- Icon load progress (inline) ---
     if (m_iconLoadState == IconLoadState::Loading) {
         float pct = m_iconsTotalThisLoad > 0
                   ? static_cast<float>(m_iconsLoadedThisLoad) / static_cast<float>(m_iconsTotalThisLoad)
@@ -127,7 +116,6 @@ void PsgViewer::RenderVisual() {
         ImGui::ProgressBar(pct, ImVec2(200, 0), buf);
     }
 
-    // --- Canvas ---
     ImVec2 canvasSize = ImGui::GetContentRegionAvail();
     if (canvasSize.x < 1.0f || canvasSize.y < 1.0f) return;
 
@@ -139,10 +127,8 @@ void PsgViewer::RenderVisual() {
     m_canvasLastSize = canvasSz;
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    // Defer the first fit until the canvas has a real size. If the tab just
-    // became visible the child can report a near-zero rect on the very first
-    // frame; clearing m_needsFit in that state would leave the tree drawn at
-    // the wrong zoom indefinitely.
+    // A tab that just became visible can report a near-zero size in its first frame: a fit to that
+    // would keep the wrong zoom, so it waits for a real size.
     if (m_needsFit && canvasSz.x > 1.0f && canvasSz.y > 1.0f)
         FitToView(canvasSz);
 
@@ -156,7 +142,6 @@ void PsgViewer::RenderVisual() {
                            ImGuiButtonFlags_MouseButtonMiddle);
     bool canvasHovered = ImGui::IsItemHovered();
 
-    // --- Zoom ---
     if (canvasHovered) {
         float wheel = ImGui::GetIO().MouseWheel;
         if (wheel != 0.0f) {
@@ -174,13 +159,13 @@ void PsgViewer::RenderVisual() {
         }
     }
 
-    // --- Pan ---
     bool wantPanRMB = canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Right);
     bool wantPanMMB = canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Middle);
     bool wantPanLMB = canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && m_hoveredNodeHash == 0;
 
     if (!m_dragging && (wantPanRMB || wantPanMMB || wantPanLMB)) {
         m_dragging = true;
+        m_dragMoved = false;
         m_dragButton = wantPanRMB ? ImGuiMouseButton_Right :
                        wantPanMMB ? ImGuiMouseButton_Middle : ImGuiMouseButton_Left;
         m_dragStart = ImGui::GetIO().MousePos;
@@ -193,60 +178,28 @@ void PsgViewer::RenderVisual() {
             delta.y = ImGui::GetIO().MousePos.y - m_dragStart.y;
             m_pan.x = m_panStart.x + delta.x;
             m_pan.y = m_panStart.y + delta.y;
+            const float threshold = ImGui::GetIO().MouseDragThreshold;
+            m_dragMoved |= delta.x * delta.x + delta.y * delta.y > threshold * threshold;
         } else {
             m_dragging = false;
         }
     }
 
-    auto isRoot = [this](uint32_t hash) -> bool {
-        for (uint32_t rh : m_psg.rootNodes)
-            if (rh == hash) return true;
-        return false;
-    };
-
-    // Ascendancy filter — only the long edges to ascendancy nodes are gated by
-    // the class selector. Nodes themselves always render.
     uint32_t selectedClassHash = 0;
     if (m_selectedClassIdx >= 0 && m_selectedClassIdx < static_cast<int>(m_psg.rootNodes.size()))
         selectedClassHash = m_psg.rootNodes[static_cast<size_t>(m_selectedClassIdx)];
 
-    // Returns true if a given node hash is an ascendancy node that doesn't
-    // belong to the currently selected class (so edges touching it must be
-    // hidden). Non-ascendancy nodes always "belong" in the tree.
-    auto isAscOwnedByOther = [&](uint32_t nodeHash) -> bool {
-        const PassiveSkillInfo* info = GetSkillInfo(nodeHash);
-        if (!info || info->ascendancy < 0) return false;   // not ascendancy
-        if (selectedClassHash == 0) return true;            // no class chosen → hide its edges
-        auto it = m_ascNodeToClass.find(nodeHash);
-        return !(it != m_ascNodeToClass.end() && it->second == selectedClassHash);
+    // An edge is drawn unless one of its ends is an ascendancy node of a class that is not selected.
+    // The nodes themselves are always drawn.
+    auto hidesEdges = [selectedClassHash](const DrawNode& draw) -> bool {
+        return draw.isAscendancy && (selectedClassHash == 0 || draw.ascendancyRoot != selectedClassHash);
     };
 
-    // Edges render only when neither endpoint is an ascendancy node that
-    // belongs to a class other than the selected one. Nodes themselves are
-    // always visible — only the connecting edges gate on class.
-    auto isEdgeShown = [&](uint32_t srcHash, uint32_t dstHash) -> bool {
-        return !isAscOwnedByOther(srcHash) && !isAscOwnedByOther(dstHash);
-    };
-
-    // Render radius scales linearly with zoom; clamped so nodes stay visible
-    // at low zoom and don't overwhelm the canvas at high zoom.
     auto scaleRadius = [&](float baseRadius) -> float {
         float r = baseRadius * m_zoom;
         float minR = 1.0f;
         float maxR = baseRadius * 4.0f;
         return (std::max)(minR, (std::min)(maxR, r));
-    };
-
-    // Classify a node into a render category and return its base radius.
-    auto baseRadiusFor = [&](const Parsers::PsgNode& node, bool groupIsJewel,
-                             const PassiveSkillInfo* skill) -> float {
-        if (isRoot(node.hash)) return kBaseRadiusRoot;
-        if (skill && skill->isKeystone) return kBaseRadiusRoot;
-        if (skill && skill->isNotable) return kBaseRadiusNotable;
-        if (skill && skill->isJewelSocket) return kBaseRadiusJewel;
-        if (groupIsJewel) return kBaseRadiusJewel;
-        if (node.orbit == 0) return kBaseRadiusNotable;
-        return kBaseRadiusSmall;
     };
 
     float edgeThickness         = (std::max)(1.0f, (std::min)(3.0f, m_zoom * 1.2f));
@@ -262,13 +215,7 @@ void PsgViewer::RenderVisual() {
     constexpr ImU32 COL_SELECTED_RING = IM_COL32(255, 255, 100, 255);
     constexpr ImU32 COL_HOVERED_RING  = IM_COL32(255, 255, 255, 220);
 
-    // Search-based dim integration. When a search is active, non-matching
-    // nodes and edges render at reduced alpha so matches stand out.
-    auto isHashMatch = [this](uint32_t hash) -> bool {
-        if (m_searchBuf[0] == '\0') return true;     // no search = all visible
-        return m_searchMatchSet.find(hash) != m_searchMatchSet.end();
-    };
-    // Modulate the alpha channel of an ImU32 by a 0..1 multiplier.
+    // While a search is active, what does not match it (DrawNode::matchesSearch) is drawn faintly.
     auto dimColor = [](ImU32 col, float alphaMul) -> ImU32 {
         if (alphaMul >= 0.999f) return col;
         int a = static_cast<int>(((col >> IM_COL32_A_SHIFT) & 0xFF) * alphaMul);
@@ -278,173 +225,140 @@ void PsgViewer::RenderVisual() {
 
     dl->PushClipRect(canvasPos, ImVec2(canvasPos.x + canvasSz.x, canvasPos.y + canvasSz.y), true);
 
-    // --- Draw edges ---
-    // PSG edges are stored unidirectionally (A->B exists, B->A does not).
-    // Both endpoints must pass the ascendancy filter for the edge to render.
+    // Two passes: the selected node's edges on top. The file stores an edge in one direction only, so
+    // only the edges stored at the selected node are highlighted.
     for (int pass = 0; pass < 2; ++pass) {
-        for (const auto& group : m_psg.groups) {
-            for (const auto& node : group.nodes) {
-                bool nodeIsSelected = (node.hash == m_selectedNodeHash && m_selectedNodeHash != 0);
-                if (pass == 0 && nodeIsSelected) continue;
-                if (pass == 1 && !nodeIsSelected) continue;
+        for (const DrawNode& draw : m_drawNodes) {
+            const Parsers::PsgNode& node = *draw.node;
+            bool nodeIsSelected = (node.hash == m_selectedNodeHash && m_selectedNodeHash != 0);
+            if (pass == 0 && nodeIsSelected) continue;
+            if (pass == 1 && !nodeIsSelected) continue;
+            if (hidesEdges(draw)) continue;
 
-                ImVec2 sp = WorldToScreen(node.worldX, node.worldY, canvasPos, canvasSz);
+            ImVec2 sp = WorldToScreen(node.worldX, node.worldY, canvasPos, canvasSz);
 
-                for (const auto& edge : node.edges) {
-                    if (!isEdgeShown(node.hash, edge.targetHash)) continue;
+            for (const uint32_t targetIndex : draw.targets) {
+                const DrawNode& target = m_drawNodes[targetIndex];
+                if (hidesEdges(target)) continue;
 
-                    const Parsers::PsgNode* target = m_psg.FindNode(edge.targetHash);
-                    if (!target) continue;
+                ImVec2 tp = WorldToScreen(target.node->worldX, target.node->worldY, canvasPos, canvasSz);
 
-                    ImVec2 tp = WorldToScreen(target->worldX, target->worldY, canvasPos, canvasSz);
+                ImU32 edgeCol = nodeIsSelected ? COL_EDGE_SELECTED : COL_EDGE;
+                float thickness = nodeIsSelected ? edgeThicknessSelected : edgeThickness;
 
-                    ImU32 edgeCol = nodeIsSelected ? COL_EDGE_SELECTED : COL_EDGE;
-                    float thickness = nodeIsSelected ? edgeThicknessSelected : edgeThickness;
-
-                    // Dim edges whose endpoints don't both match the search.
-                    bool edgeMatches = isHashMatch(node.hash) || isHashMatch(edge.targetHash);
-                    float edgeAlpha = (m_searchBuf[0] == '\0') ? 1.0f : (edgeMatches ? 0.7f : 0.1f);
-                    dl->AddLine(sp, tp, dimColor(edgeCol, edgeAlpha), thickness);
-                }
+                bool edgeMatches = draw.matchesSearch || target.matchesSearch;
+                float edgeAlpha = (m_searchBuf[0] == '\0') ? 1.0f : (edgeMatches ? 0.7f : 0.1f);
+                dl->AddLine(sp, tp, dimColor(edgeCol, edgeAlpha), thickness);
             }
         }
     }
 
-    // --- Draw nodes + hit test ---
-    // closestDistSq starts at +inf so the first node under the cursor wins;
-    // later nodes only replace it if they are *closer* to the cursor. The
-    // per-node hitSq check alone decides membership — no global minimum
-    // radius that would break big-zoom picks.
+    // Of the drawn circles under the cursor, the one whose centre is closest is hovered.
     float closestDistSq = 1e30f;
     uint32_t closestHash = 0;
+    const DrawNode* closestNode = nullptr;
     ImVec2 mousePos = ImGui::GetIO().MousePos;
 
-    for (size_t gi = 0; gi < m_psg.groups.size(); ++gi) {
-        const auto& group = m_psg.groups[gi];
-        for (const auto& node : group.nodes) {
-            ImVec2 sp = WorldToScreen(node.worldX, node.worldY, canvasPos, canvasSz);
+    for (const DrawNode& draw : m_drawNodes) {
+        const Parsers::PsgNode& node = *draw.node;
+        ImVec2 sp = WorldToScreen(node.worldX, node.worldY, canvasPos, canvasSz);
 
-            const PassiveSkillInfo* skill = GetSkillInfo(node.hash);
-            float baseR = baseRadiusFor(node, group.isJewel, skill);
-            float radius = scaleRadius(baseR);
+        const PassiveSkillInfo* skill = draw.skill;
+        float radius = scaleRadius(draw.baseRadius);
 
-            // Off-screen early-out (use a margin slightly larger than the max
-            // possible render radius so icons don't pop in/out at the edges).
-            float margin = radius + 4.0f;
-            if (sp.x < canvasPos.x - margin || sp.x > canvasPos.x + canvasSz.x + margin ||
-                sp.y < canvasPos.y - margin || sp.y > canvasPos.y + canvasSz.y + margin) {
-                continue;
-            }
+        float margin = radius + 4.0f;
+        if (sp.x < canvasPos.x - margin || sp.x > canvasPos.x + canvasSz.x + margin ||
+            sp.y < canvasPos.y - margin || sp.y > canvasPos.y + canvasSz.y + margin) {
+            continue;
+        }
 
-            bool nodeIsRoot = isRoot(node.hash);
-            bool nodeIsJewel = group.isJewel || (skill && skill->isJewelSocket);
+        bool nodeIsRoot = draw.isRoot;
+        bool nodeIsJewel = draw.isJewel;
 
-            // Dim non-matching nodes when a search is active.
-            bool nodeMatches = isHashMatch(node.hash);
-            float alphaMul = nodeMatches ? 1.0f : 0.15f;
+        float alphaMul = draw.matchesSearch ? 1.0f : 0.15f;
 
-            // Resolve icon texture (if available).
-            ImTextureID tex = ImTextureID{};
-            if (skill && !skill->iconPath.empty())
-                tex = m_icons.Get(skill->iconPath);
+        const ImTextureID tex = draw.icon;
 
-            if (tex != ImTextureID{}) {
-                ImVec2 iconMin(sp.x - radius, sp.y - radius);
-                ImVec2 iconMax(sp.x + radius, sp.y + radius);
-                // Round the image corners all the way to the radius so the
-                // icon appears inside a perfect circle.
-                dl->AddImageRounded(tex, iconMin, iconMax,
-                                    ImVec2(0, 0), ImVec2(1, 1),
-                                    dimColor(IM_COL32_WHITE, alphaMul),
-                                    radius,
-                                    ImDrawFlags_RoundAll);
-                // Thin outline circle around the icon.
-                ImU32 outlineCol = IM_COL32(40, 40, 50, 220);
-                if (nodeIsRoot)                        outlineCol = IM_COL32(255, 200, 50, 255);
-                else if (skill && skill->isKeystone)   outlineCol = IM_COL32(230, 100, 90, 255);
-                else if (skill && skill->isNotable)    outlineCol = IM_COL32(80, 140, 255, 255);
-                else if (nodeIsJewel)                  outlineCol = IM_COL32(80, 220, 220, 255);
-                float outlineThick = (std::max)(1.0f, (std::min)(3.0f, radius * 0.08f));
-                dl->AddCircle(sp, radius, dimColor(outlineCol, alphaMul), 0, outlineThick, ImDrawFlags_StrokeCenter);
+        if (tex != ImTextureID{}) {
+            ImVec2 iconMin(sp.x - radius, sp.y - radius);
+            ImVec2 iconMax(sp.x + radius, sp.y + radius);
+            // Rounded by its radius: a circle.
+            dl->AddImageRounded(tex, iconMin, iconMax,
+                                ImVec2(0, 0), ImVec2(1, 1),
+                                dimColor(IM_COL32_WHITE, alphaMul),
+                                radius,
+                                ImDrawFlags_RoundAll);
+            ImU32 outlineCol = IM_COL32(40, 40, 50, 220);
+            if (nodeIsRoot)                        outlineCol = IM_COL32(255, 200, 50, 255);
+            else if (skill && skill->isKeystone)   outlineCol = IM_COL32(230, 100, 90, 255);
+            else if (skill && skill->isNotable)    outlineCol = IM_COL32(80, 140, 255, 255);
+            else if (nodeIsJewel)                  outlineCol = IM_COL32(80, 220, 220, 255);
+            float outlineThick = (std::max)(1.0f, (std::min)(3.0f, radius * 0.08f));
+            dl->AddCircle(sp, radius, dimColor(outlineCol, alphaMul), 0, outlineThick, ImDrawFlags_StrokeCenter);
+        } else {
+            ImU32 fillColor = COL_REGULAR;
+            if (nodeIsRoot)                           fillColor = COL_ROOT;
+            else if (skill && skill->isKeystone)      fillColor = COL_KEYSTONE;
+            else if (skill && skill->isNotable)       fillColor = COL_NOTABLE;
+            else if (nodeIsJewel)                     fillColor = COL_JEWEL;
+            else if (node.orbit == 0)                 fillColor = COL_NOTABLE;
+
+            fillColor = dimColor(fillColor, alphaMul);
+
+            if (nodeIsJewel && !nodeIsRoot) {
+                float d = radius * 1.4f;
+                ImVec2 pts[4] = {
+                    ImVec2(sp.x, sp.y - d),
+                    ImVec2(sp.x + d, sp.y),
+                    ImVec2(sp.x, sp.y + d),
+                    ImVec2(sp.x - d, sp.y)
+                };
+                dl->AddConvexPolyFilled(pts, 4, fillColor);
             } else {
-                // Fallback: colored circle/diamond based on type.
-                ImU32 fillColor = COL_REGULAR;
-                if (nodeIsRoot)                           fillColor = COL_ROOT;
-                else if (skill && skill->isKeystone)      fillColor = COL_KEYSTONE;
-                else if (skill && skill->isNotable)       fillColor = COL_NOTABLE;
-                else if (nodeIsJewel)                     fillColor = COL_JEWEL;
-                else if (node.orbit == 0)                 fillColor = COL_NOTABLE;
-
-                fillColor = dimColor(fillColor, alphaMul);
-
-                if (nodeIsJewel && !nodeIsRoot) {
-                    float d = radius * 1.4f;
-                    ImVec2 pts[4] = {
-                        ImVec2(sp.x, sp.y - d),
-                        ImVec2(sp.x + d, sp.y),
-                        ImVec2(sp.x, sp.y + d),
-                        ImVec2(sp.x - d, sp.y)
-                    };
-                    dl->AddConvexPolyFilled(pts, 4, fillColor);
-                } else {
-                    dl->AddCircleFilled(sp, radius, fillColor);
-                }
+                dl->AddCircleFilled(sp, radius, fillColor);
             }
+        }
 
-            if (node.hash == m_selectedNodeHash && m_selectedNodeHash != 0) {
-                // Keep the selection ring fully visible so the current search
-                // match pan target stays prominent even when dimmed.
-                dl->AddCircle(sp, radius + 4.0f, COL_SELECTED_RING, 0, 2.0f, ImDrawFlags_StrokeCenter);
-            }
+        if (node.hash == m_selectedNodeHash && m_selectedNodeHash != 0) {
+            // Never dimmed: it marks the match the search moved to.
+            dl->AddCircle(sp, radius + 4.0f, COL_SELECTED_RING, 0, 2.0f, ImDrawFlags_StrokeCenter);
+        }
 
-            // Hit test against the actual render radius so the tooltip
-            // triggers anywhere inside the visible icon, regardless of zoom.
-            // A tiny 3px floor keeps sub-pixel nodes at extreme zoom-out
-            // still pickable, but otherwise the clickable area matches the
-            // drawn circle exactly.
-            if (canvasHovered) {
-                float dx = sp.x - mousePos.x;
-                float dy = sp.y - mousePos.y;
-                float distSq = dx * dx + dy * dy;
-                float hitR = (std::max)(radius, 3.0f);
-                float hitSq = hitR * hitR;
-                if (distSq <= hitSq && distSq < closestDistSq) {
-                    closestDistSq = distSq;
-                    closestHash = node.hash;
-                }
+        // At least 3 px, so nodes can still be hit when the tree is zoomed far out.
+        if (canvasHovered) {
+            float dx = sp.x - mousePos.x;
+            float dy = sp.y - mousePos.y;
+            float distSq = dx * dx + dy * dy;
+            float hitR = (std::max)(radius, 3.0f);
+            float hitSq = hitR * hitR;
+            if (distSq <= hitSq && distSq < closestDistSq) {
+                closestDistSq = distSq;
+                closestHash = node.hash;
+                closestNode = &draw;
             }
         }
     }
 
     m_hoveredNodeHash = closestHash;
 
-    // Hovered outline
     if (m_hoveredNodeHash != 0 && m_hoveredNodeHash != m_selectedNodeHash) {
-        const Parsers::PsgNode* hovNode = m_psg.FindNode(m_hoveredNodeHash);
-        if (hovNode) {
-            ImVec2 hp = WorldToScreen(hovNode->worldX, hovNode->worldY, canvasPos, canvasSz);
-            auto idxIt = m_psg.nodeIndex.find(m_hoveredNodeHash);
-            bool hovJewel = (idxIt != m_psg.nodeIndex.end()) && m_psg.groups[idxIt->second.first].isJewel;
-            const PassiveSkillInfo* skill = GetSkillInfo(hovNode->hash);
-            float hovBase = baseRadiusFor(*hovNode, hovJewel, skill);
-            float hovRadius = scaleRadius(hovBase);
-            dl->AddCircle(hp, hovRadius + 3.0f, COL_HOVERED_RING, 0, 1.5f, ImDrawFlags_StrokeCenter);
-        }
+        const Parsers::PsgNode& hovNode = *closestNode->node;
+        ImVec2 hp = WorldToScreen(hovNode.worldX, hovNode.worldY, canvasPos, canvasSz);
+        dl->AddCircle(hp, scaleRadius(closestNode->baseRadius) + 3.0f, COL_HOVERED_RING, 0, 1.5f, ImDrawFlags_StrokeCenter);
     }
 
     dl->PopClipRect();
 
-    // --- Click selection ---
     if (canvasHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left) && m_hoveredNodeHash != 0) {
         m_selectedNodeHash = m_hoveredNodeHash;
     }
-    if (canvasHovered && ImGui::IsMouseReleased(ImGuiMouseButton_Left) && m_hoveredNodeHash == 0 && !m_dragging) {
-        m_selectedNodeHash = 0;
+    if (ImGui::IsMouseReleased(ImGuiMouseButton_Left)) {
+        if (canvasHovered && m_hoveredNodeHash == 0 && !m_dragMoved) m_selectedNodeHash = 0;
+        m_dragMoved = false;
     }
 
-    // --- Hover tooltip (game-like style) ---
     if (m_hoveredNodeHash != 0 && canvasHovered) {
-        const Parsers::PsgNode* hovNode = m_psg.FindNode(m_hoveredNodeHash);
+        const Parsers::PsgNode* hovNode = closestNode ? closestNode->node : nullptr;
         if (hovNode) {
             auto it = m_psg.nodeIndex.find(m_hoveredNodeHash);
             size_t groupIdx = (it != m_psg.nodeIndex.end()) ? it->second.first : 0;
@@ -457,10 +371,9 @@ void PsgViewer::RenderVisual() {
 
             ImGui::BeginTooltip();
 
-            bool nodeIsRoot = isRoot(hovNode->hash);
-            const PassiveSkillInfo* skill = GetSkillInfo(hovNode->hash);
+            bool nodeIsRoot = closestNode->isRoot;
+            const PassiveSkillInfo* skill = closestNode->skill;
 
-            // Title: node name (yellow)
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.85f, 0.3f, 1.0f));
             if (skill && !skill->name.empty())
                 ImGui::TextUnformatted(skill->name.c_str());
@@ -470,8 +383,7 @@ void PsgViewer::RenderVisual() {
                 ImGui::Text("Node 0x%X", hovNode->hash);
             ImGui::PopStyleColor();
 
-            // Formatted stats (blue, game-like) — format on demand per the
-            // active language with English fallback per stat.
+            // A stat without a text in the chosen language is shown in English.
             if (skill && !skill->statRows.empty()) {
                 const ImVec4 statColor(0.55f, 0.75f, 1.0f, 1.0f);
                 const Parsers::CsdFormatMap* langMap = nullptr;
@@ -507,7 +419,6 @@ void PsgViewer::RenderVisual() {
                 }
             }
 
-            // Flavour text (gray, after a separator)
             if (skill && !skill->flavourText.empty() && skill->flavourText != "null") {
                 ImGui::Separator();
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.65f, 0.65f, 0.7f, 1.0f));
@@ -515,12 +426,10 @@ void PsgViewer::RenderVisual() {
                 ImGui::PopStyleColor();
             }
 
-            // --- Ctrl-held: extended details ---
             if (ctrlHeld) {
                 ImGui::Separator();
                 ImGui::TextDisabled("-- Ctrl: Details --");
 
-                // Type badge
                 const char* nodeType = "Small Passive";
                 ImVec4 typeColor(0.7f, 0.8f, 0.9f, 1.0f);
                 if (nodeIsRoot) { nodeType = "Class Start"; typeColor = ImVec4(1.0f, 0.7f, 0.2f, 1.0f); }
@@ -541,7 +450,6 @@ void PsgViewer::RenderVisual() {
                 ImGui::Text("Position: (%.0f, %.0f)", hovNode->worldX, hovNode->worldY);
 
                 if (skill) {
-                    // Raw stat values + row references
                     if (!skill->statRows.empty()) {
                         ImGui::Separator();
                         ImGui::TextColored(ImVec4(0.6f, 0.8f, 1.0f, 1.0f), "Stats (%u):",
@@ -569,7 +477,6 @@ void PsgViewer::RenderVisual() {
                     if (skill->atlasSubTree >= 0)
                         ImGui::Text("AtlasSubTree: %lld", static_cast<long long>(skill->atlasSubTree));
 
-                    // Boolean flags (compact)
                     std::string flags;
                     auto addFlag = [&](bool v, const char* name) {
                         if (!v) return;
@@ -618,7 +525,6 @@ void PsgViewer::RenderVisual() {
                                             static_cast<uint32_t>(hovNode->edges.size() - 12));
                 }
             } else {
-                // Hint to user: Ctrl reveals more info
                 if (skill) {
                     ImGui::Separator();
                     ImGui::TextDisabled("Hold Ctrl for details");

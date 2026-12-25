@@ -4,7 +4,7 @@
 
 namespace GGPKExp {
 
-// Static instance — reused across calls (MemoryEditor is stateful per-instance for scroll etc.)
+// MemoryEditor keeps its scroll and cursor state between frames.
 static MemoryEditor s_memEdit;
 
 void HexViewer::LoadData(std::vector<uint8_t> data, const std::string& /*path*/) {

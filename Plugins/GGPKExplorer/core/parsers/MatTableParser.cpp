@@ -3,18 +3,17 @@
 
 namespace GGPKExp { namespace Parsers {
 
-// File format (matches sub_7FF7AE5D6CC0 in PathOfExileSteam.exe v0.4.0j):
-//
+// File layout, as the loader of the 0.4.0j client reads it (records are packed):
 //   u32 version                                    (== 2)
 //   u32 matCount
-//   { u64 keyHash; u64 valueHash; }  × matCount     (16 bytes each — Section 1)
+//   { u64 keyHash; u64 valueHash; }  × matCount     (Section 1, 16 bytes each)
 //   u32 comboCount
 //   { u64 comboKey; u32 paramOffset;
-//     u16 paramCount; }              × comboCount   (14 bytes each — Section 2)
+//     u16 paramCount; }              × comboCount   (Section 2, 14 bytes each)
 //   u32 paramIdCount
-//   u16 paramId                      × paramIdCount (2 bytes each  — Section 3)
+//   u16 paramId                      × paramIdCount (Section 3)
 
-// Conservative upper bounds. Actual shipped values are ~250k / ~85k / ~1.3M.
+// Sanity limits; the shipped file holds about 250k / 85k / 1.3M.
 static constexpr uint32_t kMatCapCount    = 10'000'000u;
 static constexpr uint32_t kComboCapCount  = 10'000'000u;
 static constexpr uint32_t kParamIdCapCount = 100'000'000u;
@@ -30,16 +29,13 @@ Result<MatTableData> ParseMatTable(const uint8_t* data, size_t size) {
     if (!reader.IsValid())
         return Result<MatTableData>::Fail("Failed to read mat_table version");
 
-    // Engine treats any version != 2 as invalid and ignores the file entirely.
+    // The engine ignores a file of any other version.
     if (result.version != 2) {
         return Result<MatTableData>::Fail(
             "Unsupported mat_table version " + std::to_string(result.version) +
             " (engine expects 2)");
     }
 
-    // ---------------------------------------------------------------------
-    // Section 1: main mat entries, 16 bytes per record.
-    // ---------------------------------------------------------------------
     uint32_t matCount = reader.Read<uint32_t>();
     if (!reader.IsValid())
         return Result<MatTableData>::Fail("Failed to read Section 1 count");
@@ -64,9 +60,6 @@ Result<MatTableData> ParseMatTable(const uint8_t* data, size_t size) {
         return Result<MatTableData>::Fail(
             "Section 1 read failed at offset " + std::to_string(reader.Position()));
 
-    // ---------------------------------------------------------------------
-    // Section 2: graph combinations, 14 bytes per record (u64 + u32 + u16).
-    // ---------------------------------------------------------------------
     uint32_t comboCount = reader.Read<uint32_t>();
     if (!reader.IsValid())
         return Result<MatTableData>::Fail("Failed to read Section 2 count");
@@ -93,9 +86,6 @@ Result<MatTableData> ParseMatTable(const uint8_t* data, size_t size) {
         return Result<MatTableData>::Fail(
             "Section 2 read failed at offset " + std::to_string(reader.Position()));
 
-    // ---------------------------------------------------------------------
-    // Section 3: flat u16 parameter IDs, 2 bytes per record.
-    // ---------------------------------------------------------------------
     uint32_t paramIdCount = reader.Read<uint32_t>();
     if (!reader.IsValid())
         return Result<MatTableData>::Fail("Failed to read Section 3 count");

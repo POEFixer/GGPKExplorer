@@ -2,9 +2,14 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
-#include <commdlg.h>
 
 #include "DatViewer.h"
+#include "CellText.h"
+#include "DatTableOrder.h"
+#include "FileRefPath.h"
+#include "InputTextString.h"
+#include "../ui/DialogWindow.h"
+#include "../ui/FileDialogs.h"
 #include "../core/GGPKManager.h"
 #include "../core/DatExport.h"
 #include "../core/PathUtils.h"
@@ -12,29 +17,25 @@
 #include "../../../POEFixer/imgui/IconsFontAwesome6.h"
 #include "editors/IconHelpers.h"
 #include <imgui.h>
-#include <fstream>
-#include <sstream>
-#include <filesystem>
 #include <cstdio>
 #include <cstring>
 #include <algorithm>
 #include <chrono>
-#include <functional>
+#include <limits>
+#include <numeric>
+#include <utility>
 
 namespace GGPKExp {
 
 namespace {
 
-// Heuristic: does a string look like a GGPK file path (contains '/' and ends
-// with a plausible alphanumeric extension)? Rendered as a hyperlink when the
-// tree confirms it resolves to a real GGPK entry (tree lookup is the real
-// filter; this heuristic just screens out obvious non-paths).
+// Has a '/' and an extension of 2 to 8 letters or digits. Only a cheap filter before the archive
+// lookup, which decides whether the text is a link.
 bool IsLikelyGGPKPath(const std::string& s) {
     if (s.empty() || s.size() > 512) return false;
     if (s.find('/') == std::string::npos) return false;
     auto dot = s.rfind('.');
     if (dot == std::string::npos || dot == s.size() - 1) return false;
-    // Extension must be 2-8 chars, alphanumeric (letters + digits)
     size_t extLen = s.size() - dot - 1;
     if (extLen < 2 || extLen > 8) return false;
     for (size_t i = dot + 1; i < s.size(); ++i) {
@@ -45,18 +46,75 @@ bool IsLikelyGGPKPath(const std::string& s) {
     return true;
 }
 
+// The type of a cell in the clipboard format ("dat:<type>:<value>").
+const char* ClipboardType(ColumnType type) {
+    switch (type) {
+    case ColumnType::Bool:       return "bool";
+    case ColumnType::I16:        return "i16";
+    case ColumnType::U16:        return "u16";
+    case ColumnType::I32:
+    case ColumnType::EnumRow:    return "i32";
+    case ColumnType::U8:         return "u8";
+    case ColumnType::U32:        return "u32";
+    case ColumnType::F32:        return "f32";
+    case ColumnType::String:     return "string";
+    case ColumnType::Row:        return "row";
+    case ColumnType::ForeignRow: return "foreignrow";
+    default:                     return "unknown";
+    }
+}
+
+bool SameTable(const std::string& a, const std::string& b) {
+    return FileRefPath::LowerCopy(a) == FileRefPath::LowerCopy(b);
+}
+
+// Values the inline field edits; the others open the side panel.
+bool IsInlineEditable(const ColumnDef& col) {
+    if (col.isArray) return false;
+    return CellText::IsInteger(col.type) || col.type == ColumnType::Bool || col.type == ColumnType::F32 ||
+           (col.type == ColumnType::String && !FileRefPath::HasHint(col));
+}
+
 } // anonymous namespace
 
-// ---------------------------------------------------------------------------
-// LoadData
-// ---------------------------------------------------------------------------
+bool DatViewer::ShowsHex(const ColumnDef& col)
+{
+    return col.isHash;
+}
+
+std::string DatViewer::TypeLabel(const ColumnDef& col)
+{
+    std::string label = col.refTable;
+    if (label.empty()) {
+        switch (col.type) {
+        case ColumnType::Bool:       label = "bool";     break;
+        case ColumnType::I16:        label = "i16";      break;
+        case ColumnType::U16:        label = "u16";      break;
+        case ColumnType::I32:        label = "i32";      break;
+        case ColumnType::U8:         label = "u8";       break;
+        case ColumnType::U32:        label = "u32";      break;
+        case ColumnType::F32:        label = "f32";      break;
+        case ColumnType::String:     label = "string";   break;
+        case ColumnType::Row:        label = "row";      break;
+        case ColumnType::ForeignRow: label = "rid";      break;
+        case ColumnType::EnumRow:    label = "enum";     break;
+        default:                     label = "?";        break;
+        }
+    }
+    if (col.isArray)    label = "array<" + label + ">";
+    if (col.isInterval) label += " interval";
+    return label;
+}
+
+// The text of a cell of column `col` as the table shows it.
+std::string DatViewer::DisplayText(const CellValue& val, int col) const
+{
+    return DatExport::CellToString(val, &m_table->columns[static_cast<size_t>(col)]);
+}
 
 void DatViewer::LoadData(std::vector<uint8_t> data, const std::string& path)
 {
     Clear();
-    // Phase 2 / T5: drop any per-cell array expand/collapse state from the
-    // previous file so it can't bleed across loads.
-    m_expandedArrays.clear();
 
     m_tableName = ExtractTableName(path);
     m_dat = Parse(data);
@@ -70,21 +128,26 @@ void DatViewer::LoadData(std::vector<uint8_t> data, const std::string& path)
 
     if (!m_table) {
         m_error = "No schema for: " + m_tableName;
-        // Note: we still have m_dat.valid == true, so hex fallback message is shown below
+        // m_dat stays valid: Render then names the Hex tab instead of a parse error.
         return;
     }
 
+    if (m_dat.rowCount > 0 && static_cast<uint32_t>(m_table->totalRowSize) != m_dat.rowLength) {
+        m_layoutError = "the table definition does not match this file (" + std::to_string(m_dat.rowLength) +
+            " bytes per row in the file, " + std::to_string(m_table->totalRowSize) +
+            " in the definition). It is corrected by the next game data update.";
+    }
+
     if (m_taskRunner) {
-        // Async decode path
         m_decodeState = DecodeState::Decoding;
-        m_decodeFuture = m_taskRunner->Submit(
-            [this](std::atomic<bool>& cancelFlag, AsyncTaskRunner::ProgressCallback progress) -> Result<void> {
+        m_decodeFuture = m_taskRunner->Submit<void>(
+            [this](const std::atomic<bool>& cancelFlag) -> Result<void> {
                 const uint32_t totalRows = m_dat.rowCount;
                 std::vector<std::vector<CellValue>> decodedRows;
                 decodedRows.reserve(totalRows);
 
                 for (uint32_t rowIdx = 0; rowIdx < totalRows; ++rowIdx) {
-                    if (cancelFlag.load(std::memory_order_relaxed))
+                    if (cancelFlag.load(std::memory_order_relaxed) || m_decodeCancel.load(std::memory_order_relaxed))
                         return Result<void>::Fail("Cancelled");
 
                     std::vector<CellValue> row;
@@ -104,7 +167,6 @@ void DatViewer::LoadData(std::vector<uint8_t> data, const std::string& path)
                             std::lock_guard lock(m_decodeStatusMutex);
                             m_decodeStatus = "Decoding row " + std::to_string(rowIdx) + "/" + std::to_string(totalRows);
                         }
-                        progress(pct, "");
                     }
                 }
 
@@ -114,15 +176,10 @@ void DatViewer::LoadData(std::vector<uint8_t> data, const std::string& path)
             });
         m_loaded = true;
     } else {
-        // Synchronous decode fallback
         DecodeAllRows();
         FinalizeAfterDecode();
     }
 }
-
-// ---------------------------------------------------------------------------
-// DecodeAllRows
-// ---------------------------------------------------------------------------
 
 void DatViewer::DecodeAllRows()
 {
@@ -147,35 +204,77 @@ void DatViewer::DecodeAllRows()
     m_decodeState = DecodeState::Ready;
 }
 
-// ---------------------------------------------------------------------------
-// CellToString
-// ---------------------------------------------------------------------------
-
-std::string DatViewer::CellToString(const CellValue& val, const ColumnDef* col) const
+bool DatViewer::ResolveFileRef(const std::string& value, const ColumnDef& col, std::string& path) const
 {
-    return DatExport::CellToString(val, col);
+    return m_ggpkManager && FileRefPath::Resolve(value, col,
+        [this](const std::string& candidate) { return m_ggpkManager->FindNodeByPath(candidate) != nullptr; }, path);
 }
 
-// ---------------------------------------------------------------------------
-// RenderArrayItem — render a single array element at (row, cIdx, itemIdx).
-// Handles three cases (order preserved from the legacy RenderCellArray):
-//   1. ForeignRow element (int64_t + col->refTable non-empty) → clickable
-//      hyperlink that sets pendingNavPath/pendingNavRow (plain click, mirrors
-//      the top-level foreign-row UX).
-//   2. String element → path hyperlink when the tree resolves it (Ctrl+Click
-//      navigates). Strings on a schema-declared file-ref column that do NOT
-//      resolve are rendered red with a warning prefix (T6).
-//   3. Everything else → primitive render via CellToString.
-// ---------------------------------------------------------------------------
-
-void DatViewer::RenderArrayItem(const CellValue& item, const ColumnDef* col, int row, int cIdx, int itemIdx)
+std::string DatViewer::StoredFileRef(const std::string& path, int col) const
 {
-    // Foreign-row reference inside an array is stored as int64_t (see
-    // DecodeCell: ForeignRow/Row array elements decoded as int64_t).
-    if (std::holds_alternative<int64_t>(item) && col && !col->refTable.empty()) {
-        int64_t rowRef = std::get<int64_t>(item);
-        if (rowRef >= 0) {
-            std::string label = std::to_string(rowRef);
+    const std::string_view ext = FileRefPath::Extension(path);
+    size_t bare = 0;
+    for (const auto& row : m_rows) {
+        const std::string* value = static_cast<size_t>(col) < row.size()
+            ? std::get_if<std::string>(&row[static_cast<size_t>(col)]) : nullptr;
+        if (!value || value->empty() || *value == "null") continue;
+        if (!FileRefPath::Extension(*value).empty()) return path;
+        if (++bare == 100) break;
+    }
+    return bare > 0 ? path.substr(0, path.size() - ext.size()) : path;
+}
+
+// Columns with a file hint, and any text that looks like a path and is a file.
+DatViewer::PathState DatViewer::ClassifyPath(const std::string& value, const ColumnDef& col, std::string& target) const
+{
+    const bool hint = FileRefPath::HasHint(col);
+    if (value.empty() || value == "null" || (!hint && !IsLikelyGGPKPath(value))) return PathState::Plain;
+    if (ResolveFileRef(value, col, target)) return PathState::Link;
+    // Without an extension it is the name of an object type, not of a file that is missing.
+    return hint && !FileRefPath::Extension(value).empty() ? PathState::Missing : PathState::Plain;
+}
+
+void DatViewer::RenderPathCell(PathState state, const std::string& value, const std::string& target, const ColumnDef& col)
+{
+    if (state == PathState::Link) {
+        ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "%s", value.c_str());
+        if (ImGui::IsItemHovered()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+            ImGui::SetTooltip("Ctrl+Click to navigate to %s", target.c_str());
+        }
+        if (ImGui::IsItemClicked() && ImGui::GetIO().KeyCtrl) {
+            pendingNavPath = target;
+            pendingNavRow  = -1;
+        }
+        return;
+    }
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
+    ImGui::Text("%s%s", m_fa6Available ? ICON_FA_TRIANGLE_EXCLAMATION " " : "[!] ", value.c_str());
+    ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) RenderMissingFileRefTooltip(value, col);
+}
+
+void DatViewer::FollowRow(const std::string& table, int64_t row, const std::string& path)
+{
+    if (row < 0 || row > (std::numeric_limits<int>::max)()) return;
+    if (SameTable(table, m_tableName)) {
+        ScrollToRow(static_cast<int>(row));
+        return;
+    }
+    pendingNavPath = path.empty() ? table + ".datc64" : path;
+    pendingNavRow = static_cast<int>(row);
+}
+
+void DatViewer::RenderArrayItem(const CellValue& item, const ColumnDef& col, int row, int cIdx, int itemIdx)
+{
+    if (col.type == ColumnType::Row || col.type == ColumnType::ForeignRow) {
+        const int64_t rowRef = std::holds_alternative<int64_t>(item) ? std::get<int64_t>(item) : int64_t{-1};
+        if (rowRef < 0) {
+            ImGui::TextDisabled("<null>");
+            return;
+        }
+        if (!col.refTable.empty()) {
+            const std::string label = std::to_string(rowRef);
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.4f, 0.8f, 1.0f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
             ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.4f, 0.8f, 1.0f, 0.15f));
@@ -184,100 +283,50 @@ void DatViewer::RenderArrayItem(const CellValue& item, const ColumnDef* col, int
                      label.c_str(), row, cIdx, itemIdx);
             if (ImGui::Selectable(linkId, false, ImGuiSelectableFlags_None,
                                   ImVec2(ImGui::CalcTextSize(label.c_str()).x, 0)))
-            {
-                pendingNavPath = col->refTable + ".datc64";
-                pendingNavRow = static_cast<int>(rowRef);
-            }
+                FollowRow(col.refTable, rowRef);
             ImGui::PopStyleColor(3);
             if (ImGui::IsItemHovered()) {
                 ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
                 ImGui::SetTooltip("Navigate to %s row %lld",
-                                  col->refTable.c_str(), (long long)rowRef);
+                                  col.refTable.c_str(), (long long)rowRef);
             }
             return;
         }
-        // rowRef < 0 falls through to primitive render ("-1" / "<null>")
     }
 
-    if (std::holds_alternative<std::string>(item)) {
-        const auto& s = std::get<std::string>(item);
-        const bool hasSchemaFileRef = col && (!col->refFile.empty() || !col->refFiles.empty());
-        const bool isHeuristicPath = IsLikelyGGPKPath(s);
-
-        if (hasSchemaFileRef || isHeuristicPath) {
-            // Existence check goes through GGPKManager — it covers BOTH loose
-            // GGPK files and bundle2 contents (via the path cache built on
-            // first call). VirtualTree only sees loose files, which is why
-            // bundle-contained paths (.dds / .aoc / .mesh) were falsely
-            // flagged red pre-fix. FindNodeByPath is case-insensitive.
-            const bool exists = m_ggpkManager && (m_ggpkManager->FindNodeByPath(s) != nullptr);
-            if (exists) {
-                ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "%s", s.c_str());
-                if (ImGui::IsItemHovered()) {
-                    ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                    ImGui::SetTooltip("Ctrl+Click to navigate to %s", s.c_str());
-                }
-                if (ImGui::IsItemClicked() && ImGui::GetIO().KeyCtrl) {
-                    pendingNavPath = s;
-                    pendingNavRow  = -1;
-                }
-                return;
-            }
-            if (hasSchemaFileRef) {
-                // Schema declares file-ref but GGPK lookup failed → red warn.
-                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
-                const char* prefix = m_fa6Available ? ICON_FA_TRIANGLE_EXCLAMATION " " : "[!] ";
-                ImGui::Text("%s%s", prefix, s.c_str());
-                ImGui::PopStyleColor();
-                if (ImGui::IsItemHovered()) {
-                    const char* hint = !col->refFile.empty()
-                        ? col->refFile.c_str()
-                        : (!col->refFiles.empty() ? col->refFiles.front().c_str() : "file reference");
-                    RenderMissingFileRefTooltip(s, hint);
-                }
-                return;
-            }
-            // Heuristic match but not in GGPK → plain text (backward-compat).
-        }
-        ImGui::TextUnformatted(s.c_str());
+    if (const auto* text = std::get_if<std::string>(&item)) {
+        std::string target;
+        const PathState state = ClassifyPath(*text, col, target);
+        if (state == PathState::Plain) ImGui::TextUnformatted(text->c_str());
+        else RenderPathCell(state, *text, target, col);
         return;
     }
 
-    // Primitive (int, float, bool, monostate, etc.) — render via CellToString.
-    ImGui::TextUnformatted(CellToString(item, col).c_str());
+    ImGui::TextUnformatted(DisplayText(item, cIdx).c_str());
 }
 
-// ---------------------------------------------------------------------------
-// RenderCellArray — inline rendering of array cells with per-cell
-// expand/collapse state (T5). Collapsed: toggle + up to 5 items + ", ...+N".
-// Expanded: toggle + all items. State persists in m_expandedArrays until a
-// new file is loaded. A tooltip with the full list is still offered on the
-// collapsed summary (preserves legacy UX).
-// ---------------------------------------------------------------------------
-
-void DatViewer::RenderCellArray(const CellArray& arr, const ColumnDef* col, int row, int cIdx)
+void DatViewer::RenderCellArray(const CellArray& arr, const ColumnDef& col, int row, int cIdx)
 {
     if (arr.items.empty()) {
         ImGui::TextDisabled("[]");
         return;
     }
 
-    const uint64_t key =
-        (static_cast<uint64_t>(static_cast<uint32_t>(row)) << 32)
-        | static_cast<uint32_t>(cIdx);
+    const uint64_t key = CellKey(row, cIdx);
     auto it = m_expandedArrays.find(key);
     const bool expanded = (it != m_expandedArrays.end()) && it->second;
 
-    // Toggle button — FA6 caret glyph if available, ASCII fallback otherwise.
     const char* toggleLabel = expanded
         ? (m_fa6Available ? ICON_FA_CARET_DOWN : "v")
         : (m_fa6Available ? ICON_FA_CARET_RIGHT : ">");
-    ImGui::PushID(static_cast<int>(key & 0x7FFFFFFFu));
+    ImGui::PushID(row);
+    ImGui::PushID(cIdx);
     ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
     if (ImGui::SmallButton(toggleLabel)) {
         m_expandedArrays[key] = !expanded;
     }
     ImGui::PopStyleColor();
+    ImGui::PopID();
     ImGui::PopID();
     ImGui::SameLine(0.0f, 2.0f);
 
@@ -297,58 +346,109 @@ void DatViewer::RenderCellArray(const CellArray& arr, const ColumnDef* col, int 
         ImGui::SameLine(0.0f, 0.0f);
     }
 
-    bool truncated = false;
     if (!expanded && total > shown) {
         char suffix[32];
         snprintf(suffix, sizeof(suffix), ", ...+%zu", total - shown);
         ImGui::TextDisabled("%s", suffix);
-        truncated = true;
-        // Preserve legacy tooltip UX: full list on hover while collapsed.
         if (ImGui::IsItemHovered()) {
             ImGui::BeginTooltip();
             for (size_t i = 0; i < arr.items.size(); ++i) {
-                ImGui::TextUnformatted(CellToString(arr.items[i], col).c_str());
+                ImGui::TextUnformatted(DisplayText(arr.items[i], cIdx).c_str());
             }
             ImGui::EndTooltip();
         }
         ImGui::SameLine(0.0f, 0.0f);
     }
-    (void)truncated;
 
     ImGui::TextUnformatted("]");
 }
 
-// ---------------------------------------------------------------------------
-// ExportCSV
-// ---------------------------------------------------------------------------
-
-void DatViewer::ExportCSV(const std::string& path) const
+void DatViewer::ExportCSV(const std::string& path)
 {
     if (!m_table) return;
-    DatExport::WriteCsv(PathUtils::FromUtf8(path), m_dat, *m_table, m_rows);
+    ReportExport(DatExport::WriteCsv(PathUtils::FromUtf8(path), m_dat, *m_table, m_rows), path);
 }
 
-// ---------------------------------------------------------------------------
-// Clear
-// ---------------------------------------------------------------------------
+void DatViewer::ExportJSON(const std::string& path)
+{
+    if (!m_table) return;
+    ReportExport(DatExport::WriteJson(PathUtils::FromUtf8(path), m_dat, *m_table, m_rows), path);
+}
+
+void DatViewer::ReportExport(bool written, const std::string& path)
+{
+    if (written) SetStatus("Exported to " + path, false);
+    else SetStatus("Could not write " + path + ". Close it in the other program or choose another folder.", true);
+}
+
+// An applied import is already what m_dat holds (ApplyPendingImport), so an import and edited
+// cells are saved the same way: the edits patched into those bytes.
+std::vector<uint8_t> DatViewer::BuildSaveBytes() const
+{
+    if (m_modifiedCells.empty()) return m_dat.rawData;
+    std::vector<DatEdit> edits;
+    edits.reserve(m_modifiedCells.size());
+    for (uint64_t key : m_modifiedCells) {
+        DatEdit e;
+        e.rowIndex = static_cast<uint32_t>(key >> 32);
+        e.columnIndex = static_cast<uint32_t>(key & 0xFFFFFFFFu);
+        if (e.rowIndex >= m_rows.size() || e.columnIndex >= m_rows[e.rowIndex].size()) continue;
+        e.newValue = m_rows[e.rowIndex][e.columnIndex];
+        edits.push_back(std::move(e));
+    }
+    return ApplyEdits(m_dat, m_table->columns, edits);
+}
+
+bool DatViewer::SaveChanges()
+{
+    if (!m_table || !m_onSave || m_decodeState == DecodeState::Decoding) return false;
+    if (!CommitInlineEdit()) return false;
+    if (!m_editor.CommitPendingEdit()) {
+        SetStatus("Not saved: the value in the side panel does not fit its column. Correct it or press Cancel there.", true);
+        return false;
+    }
+    if (!m_importMode && m_modifiedCells.empty()) return true;   // only an import that is not applied
+    const std::vector<uint8_t> bytes = BuildSaveBytes();
+    DatFile saved = Parse(bytes);
+    if (bytes.empty() || !saved.valid) {
+        SetStatus("Not saved: " + (m_layoutError.empty() ? std::string("the table could not be rebuilt.") : m_layoutError), true);
+        return false;
+    }
+    std::string why;
+    if (!m_onSave(bytes, &why)) {
+        SetStatus("Not saved: " + (why.empty() ? std::string("the archive refused the write.") : why) +
+                  " Your edits stay in the table; to take them over a new Load, use Export JSON and import that file.", true);
+        return false;
+    }
+    // What the archive holds now is what the next save patches and what Revert goes back to.
+    m_dat = std::move(saved);
+    m_modifiedCells.clear();
+    m_importMode = false;
+    SetStatus({}, false);
+    return true;
+}
 
 void DatViewer::Clear()
 {
-    // Wait for any pending async decode to finish before clearing state
+    FileDialogs::Shared().CloseFor(this);   // its answer was for the table that goes
+
+    // Stop a decode that still runs and wait for it: it writes into this object.
     if (m_decodeFuture.valid()) {
+        m_decodeCancel.store(true);
         m_decodeFuture.wait();
+        m_decodeFuture = {};
+        m_decodeCancel.store(false);
     }
-    // T10: cancel + join any in-flight reference scan so the worker cannot
-    // touch 'this' after Clear() returns.
+    // The same for a reference scan.
     if (m_findRefsFuture.valid()) {
         m_findRefsCancel.store(true);
         m_findRefsFuture.wait();
     }
     m_findRefsResults.clear();
     m_findRefsModalOpen = false;
-    m_findRefsOpenPopupRequested = false;
     m_findRefsTargetTable.clear();
     m_findRefsTargetRow = -1;
+    m_findRefsNextRow = -1;
     m_findRefsCurrent.store(0);
     m_findRefsTotal.store(0);
     m_findRefsCancel.store(false);
@@ -363,51 +463,46 @@ void DatViewer::Clear()
     m_table = nullptr;
     m_tableName.clear();
     m_error.clear();
+    m_layoutError.clear();
+    SetStatus({}, false);
     m_rows.clear();
     m_modifiedCells.clear();
+    m_expandedArrays.clear();
     m_editState.Cancel();
     m_columnWidths.clear();
+    m_columnHeaders.clear();
+    m_pendingScrollRow = -1;
+    m_highlightRow = -1;
+    m_highlightTimer = 0.0f;
+    m_missingRefQuery.clear();
+    m_missingRefSimilar.clear();
     m_sortColumn = -1;
     m_sortAscending = true;
     m_sortedIndices.clear();
     pendingNavPath.clear();
     pendingNavRow = -1;
     m_selectedCell = {};
-    // Phase 4 / T11: close the editor panel and reset the owner-set sentinel
-    // so the next LoadData() re-wires it (defensive; owner pointer is stable
-    // but the sentinel is cheap to reset).
     m_editor.Close();
-    m_editor_OwnerWasSet = false;
     m_loaded = false;
 
-    // T21: clear any pending/active Import state so it can't bleed across loads.
     m_importMode = false;
-    m_importLog.clear();
     m_pendingImport = {};
+    m_importFuture = {};   // a file still being read: its task needs nothing of the viewer
     m_importConfirmOpen = false;
-    m_importConfirmOpenRequested = false;
     m_importShowLog = false;
     m_pendingImportFormat.clear();
 }
 
-// ---------------------------------------------------------------------------
-// FinalizeAfterDecode — called after rows are decoded (sync or async)
-// ---------------------------------------------------------------------------
-
 void DatViewer::FinalizeAfterDecode()
 {
-    ComputeColumnWidths();
+    MeasureColumns();
     RebuildSortOrder();
+    m_adoptTableSort = true;
     m_loaded = true;
 }
 
-// ---------------------------------------------------------------------------
-// Render
-// ---------------------------------------------------------------------------
-
 void DatViewer::Render()
 {
-    // Check async decode completion
     if (m_decodeState == DecodeState::Decoding && m_decodeFuture.valid()) {
         if (m_decodeFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
             auto result = m_decodeFuture.get();
@@ -420,6 +515,8 @@ void DatViewer::Render()
             }
         }
     }
+
+    PollImport();
 
     if (m_decodeState == DecodeState::Decoding) {
         float pct = m_decodeProgress.load(std::memory_order_relaxed);
@@ -436,13 +533,11 @@ void DatViewer::Render()
         return;
     }
 
-    // Case 1: parse error (file itself is corrupt/unreadable)
     if (!m_dat.valid) {
         ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "Parse error: %s", m_error.c_str());
         return;
     }
 
-    // Info bar
     if (m_table) {
         ImGui::Text("Table: %s | %u rows | %zu columns",
                     m_tableName.c_str(),
@@ -452,143 +547,60 @@ void DatViewer::Render()
         ImGui::Text("Table: %s | %u rows | no schema", m_tableName.c_str(), m_dat.rowCount);
     }
 
-    ImGui::SameLine();
+    // The next button of the row, on a line of its own when the pane is too narrow for it.
+    const auto placeButton = [](const std::string& label) {
+        ImGui::SameLine();
+        if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(label.c_str()).x + 2.0f * ImGui::GetStyle().FramePadding.x)
+            ImGui::NewLine();
+    };
 
-    // Export CSV button (only when schema is available)
     if (m_table) {
         const std::string lblExportCsv = IconLabel(m_fa6Available, kIconExport, "Export CSV");
+        placeButton(lblExportCsv);
         if (ImGui::Button(lblExportCsv.c_str())) {
-            wchar_t filePath[MAX_PATH] = {};
-            // Pre-fill with table name
-            std::string defaultName = m_tableName + ".csv";
-            wcsncpy_s(filePath, PathUtils::Utf8ToWide(defaultName).c_str(), _TRUNCATE);
-
-            OPENFILENAMEW ofn = {};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.lpstrFilter = L"CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0";
-            ofn.lpstrFile = filePath;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-            ofn.lpstrDefExt = L"csv";
-
-            if (GetSaveFileNameW(&ofn)) {
-                const std::string utf8 = PathUtils::WideToUtf8(filePath);
-                if (!utf8.empty()) {
-                    ExportCSV(utf8);
-                }
-            }
+            FileDialogs::Shared().Show(
+                FileDialogRequest::ForType(FileDialogRequest::Mode::Save, L"csv", L"CSV Files", this,
+                                           PathUtils::Utf8ToWide(m_tableName + ".csv")),
+                [this](const std::wstring& path) { ExportCSV(PathUtils::WideToUtf8(path)); });
         }
 
-        ImGui::SameLine();
         const std::string lblExportJson = IconLabel(m_fa6Available, kIconExport, "Export JSON");
+        placeButton(lblExportJson);
         if (ImGui::Button(lblExportJson.c_str())) {
-            wchar_t filePath2[MAX_PATH] = {};
-            std::string defaultName2 = m_tableName + ".json";
-            wcsncpy_s(filePath2, PathUtils::Utf8ToWide(defaultName2).c_str(), _TRUNCATE);
-
-            OPENFILENAMEW ofn2 = {};
-            ofn2.lStructSize = sizeof(ofn2);
-            ofn2.lpstrFilter = L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0";
-            ofn2.lpstrFile = filePath2;
-            ofn2.nMaxFile = MAX_PATH;
-            ofn2.Flags = OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR;
-            ofn2.lpstrDefExt = L"json";
-
-            if (GetSaveFileNameW(&ofn2)) {
-                const std::string utf8_2 = PathUtils::WideToUtf8(filePath2);
-                if (!utf8_2.empty()) {
-                    ExportJSON(utf8_2);
-                }
-            }
+            FileDialogs::Shared().Show(
+                FileDialogRequest::ForType(FileDialogRequest::Mode::Save, L"json", L"JSON Files", this,
+                                           PathUtils::Utf8ToWide(m_tableName + ".json")),
+                [this](const std::wstring& path) { ExportJSON(PathUtils::WideToUtf8(path)); });
         }
 
-        // Import CSV
-        ImGui::SameLine();
+        const bool reading = m_importFuture.valid();
+        ImGui::BeginDisabled(reading);
         const std::string lblImportCsv = IconLabel(m_fa6Available, kIconImport, "Import CSV");
+        placeButton(lblImportCsv);
         if (ImGui::Button(lblImportCsv.c_str())) {
-            wchar_t filePath[MAX_PATH] = {};
-            OPENFILENAMEW ofn = {};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.lpstrFilter = L"CSV Files (*.csv)\0*.csv\0All Files (*.*)\0*.*\0";
-            ofn.lpstrFile = filePath;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-            ofn.lpstrDefExt = L"csv";
-            if (GetOpenFileNameW(&ofn)) {
-                const std::string utf8 = PathUtils::WideToUtf8(filePath);
-                if (!utf8.empty()) {
-                    m_pendingImport = DatImporter::ImportCSV(utf8, *m_table);
-                    m_pendingImportFormat = "csv";
-                    m_importConfirmOpen = true;
-                    m_importConfirmOpenRequested = true;
-                    m_importShowLog = false;
-                }
-            }
+            FileDialogs::Shared().Show(
+                FileDialogRequest::ForType(FileDialogRequest::Mode::Open, L"csv", L"CSV Files", this),
+                [this](const std::wstring& path) { StartImport(path, "csv"); });
         }
 
-        // Import JSON
-        ImGui::SameLine();
         const std::string lblImportJson = IconLabel(m_fa6Available, kIconImport, "Import JSON");
+        placeButton(lblImportJson);
         if (ImGui::Button(lblImportJson.c_str())) {
-            wchar_t filePath[MAX_PATH] = {};
-            OPENFILENAMEW ofn = {};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.lpstrFilter = L"JSON Files (*.json)\0*.json\0All Files (*.*)\0*.*\0";
-            ofn.lpstrFile = filePath;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.Flags = OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-            ofn.lpstrDefExt = L"json";
-            if (GetOpenFileNameW(&ofn)) {
-                const std::string utf8 = PathUtils::WideToUtf8(filePath);
-                if (!utf8.empty()) {
-                    m_pendingImport = DatImporter::ImportJSON(utf8, *m_table);
-                    m_pendingImportFormat = "json";
-                    m_importConfirmOpen = true;
-                    m_importConfirmOpenRequested = true;
-                    m_importShowLog = false;
-                }
-            }
+            FileDialogs::Shared().Show(
+                FileDialogRequest::ForType(FileDialogRequest::Mode::Open, L"json", L"JSON Files", this),
+                [this](const std::wstring& path) { StartImport(path, "json"); });
+        }
+        ImGui::EndDisabled();
+        if (reading) {
+            placeButton("Reading the file...");
+            ImGui::TextDisabled("Reading the file...");
         }
 
-        // Save Changes button — shown when cells have been modified OR when an import is pending.
         if (!m_modifiedCells.empty() || m_importMode) {
-            ImGui::SameLine();
-            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.7f, 0.2f, 1.0f));
             const std::string lblSave = IconLabel(m_fa6Available, kIconSave, "Save Changes");
-            if (ImGui::Button(lblSave.c_str()) && m_onSave && m_table) {
-                std::vector<uint8_t> serialized;
-                if (m_importMode) {
-                    // Full rebuild after Import
-                    serialized = Serialize(m_rows, m_table->columns);
-                    // ApplyPendingImport already retained interval second halves
-                    // in m_dat; rebuilding rows alone would zero them again.
-                    PatchIntervalSecondHalves(serialized, static_cast<uint32_t>(m_rows.size()),
-                        m_table->columns, ExtractIntervalSeconds(m_dat, m_table->columns));
-                } else {
-                    // Patch based (existing)
-                    std::vector<GGPKExp::DatEdit> edits;
-                    edits.reserve(m_modifiedCells.size());
-                    for (uint64_t key : m_modifiedCells) {
-                        uint32_t r = static_cast<uint32_t>(key >> 32);
-                        uint32_t c = static_cast<uint32_t>(key & 0xFFFFFFFFu);
-                        if (r >= m_rows.size() || c >= m_rows[r].size()) continue;
-                        GGPKExp::DatEdit e;
-                        e.rowIndex = r;
-                        e.columnIndex = c;
-                        e.newValue = m_rows[r][c];
-                        edits.push_back(std::move(e));
-                    }
-                    serialized = GGPKExp::ApplyEdits(m_dat, m_table->columns, edits);
-                }
-                if (!serialized.empty()) {
-                    m_onSave(std::move(serialized));
-                    m_modifiedCells.clear();
-                    m_importMode = false;  // after save, next Save uses patch path again
-                } else {
-                    // Schema mismatch or invalid dat — leave m_modifiedCells intact so
-                    // the yellow "modified" highlight remains visible.
-                }
-            }
+            placeButton(lblSave);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.2f, 0.7f, 0.2f, 1.0f));
+            if (ImGui::Button(lblSave.c_str())) SaveChanges();
             ImGui::PopStyleColor();
             ImGui::SameLine();
             if (m_importMode) {
@@ -601,28 +613,39 @@ void DatViewer::Render()
         }
     }
 
+    if (!m_status.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, m_statusIsError ? ImVec4(1.0f, 0.45f, 0.45f, 1.0f)
+                                                             : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+        ImGui::TextWrapped("%s", m_status.c_str());
+        ImGui::PopStyleColor();
+    }
+    if (!m_layoutError.empty()) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.45f, 1.0f));
+        ImGui::TextWrapped("Columns can show wrong values, and nothing can be saved or imported: %s", m_layoutError.c_str());
+        ImGui::PopStyleColor();
+    }
+
     ImGui::Separator();
 
-    // Case 2: no schema — show fallback message
     if (!m_table) {
         ImGui::TextDisabled("No schema found for '%s' — use the Hex tab to inspect raw bytes.", m_tableName.c_str());
         return;
     }
 
-    // ---- Phase 4 / T11 — ensure the editor panel has its owner wired.
-    // Done once per DatViewer instance; LoadData() resets the sentinel.
-    if (!m_editor_OwnerWasSet) {
-        m_editor.SetOwner(this);
-        m_editor_OwnerWasSet = true;
-    }
-
-    // ---- Phase 4 / T11 — two-pane layout: table (left) + optional editor (right).
+    // The table (left) and the open side panel always fit into the pane, which does not scroll
+    // sideways: a wide panel is drawn narrower (its stored width stays) and leaves the table
+    // 200 px as long as it can.
     const float avail = ImGui::GetContentRegionAvail().x;
     const bool  panelOpen = m_editor.IsOpen();
-    const float panelW    = panelOpen ? m_editor.width : 0.0f;
-    const float splitterW = panelOpen ? 4.0f : 0.0f;
-    float tableW = avail - panelW - splitterW;
-    if (tableW < 200.0f) tableW = 200.0f;
+    const float splitterW = 4.0f;
+    float tableW = avail;
+    float panelW = 0.0f;
+    if (panelOpen) {
+        const float room = avail - splitterW - 2.0f * ImGui::GetStyle().ItemSpacing.x;
+        const float least = (std::min)(CellEditorPanel::kMinWidth, room * 0.6f);
+        panelW = (std::min)(m_editor.width, (std::max)(room - 200.0f, least));
+        tableW = room - panelW;
+    }
 
     ImGui::BeginChild("##DatTableLeft", ImVec2(tableW, 0), false);
     RenderTable();
@@ -633,9 +656,8 @@ void DatViewer::Render()
         ImGui::InvisibleButton("##splitter", ImVec2(splitterW, -1));
         if (ImGui::IsItemActive()) {
             const float delta = ImGui::GetIO().MouseDelta.x;
-            m_editor.width = m_editor.width - delta;
-            if (m_editor.width < CellEditorPanel::kMinWidth) m_editor.width = CellEditorPanel::kMinWidth;
-            if (m_editor.width > CellEditorPanel::kMaxWidth) m_editor.width = CellEditorPanel::kMaxWidth;
+            if (delta != 0.0f)
+                m_editor.width = std::clamp(panelW - delta, CellEditorPanel::kMinWidth, CellEditorPanel::kMaxWidth);
         }
         if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
             ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
@@ -645,10 +667,9 @@ void DatViewer::Render()
         ImGui::GetWindowDrawList()->AddLineV(p0.x + 2.0f, p0.y, p1.y, IM_COL32(100, 100, 100, 255));
 
         ImGui::SameLine();
-        m_editor.Render(m_editor.width);
+        m_editor.Render(panelW);
     }
 
-    // Tick highlight timer (previously at end of table block)
     if (m_highlightTimer > 0.0f) {
         m_highlightTimer -= ImGui::GetIO().DeltaTime;
         if (m_highlightTimer <= 0.0f) {
@@ -657,25 +678,17 @@ void DatViewer::Render()
         }
     }
 
-    // T10: render Find references modal (no-op when not open).
     RenderFindReferencesModal();
 
-    // T21: render Import preview modal (no-op when not open).
     RenderImportModal();
 }
-
-// ---------------------------------------------------------------------------
-// RenderTable — Phase 4 / T11 extracted body of the ImGui table. Runs inside
-// the left-side child region laid out by Render().
-// ---------------------------------------------------------------------------
 
 void DatViewer::RenderTable()
 {
     if (!m_table) return;
 
-    // Case 3: table with schema — render ImGui table
     const int colCount = static_cast<int>(m_table->columns.size());
-    const int totalCols = colCount + 1; // +1 for row index
+    const int totalCols = colCount + 1;   // "Row" comes first
 
     ImGuiTableFlags flags =
         ImGuiTableFlags_SizingFixedFit |
@@ -686,60 +699,31 @@ void DatViewer::RenderTable()
         ImGuiTableFlags_ScrollY       |
         ImGuiTableFlags_Sortable;
 
+    // One ImGui table per DAT table: each keeps its own column widths and sort.
+    ImGui::PushID(m_tableName.c_str());
     ImVec2 tableSize(0.0f, ImGui::GetContentRegionAvail().y);
-    if (!ImGui::BeginTable("##DatTable", totalCols, flags, tableSize))
+    if (!ImGui::BeginTable("##DatTable", totalCols, flags, tableSize)) {
+        ImGui::PopID();
         return;
+    }
 
-    // Column headers
-    ImGui::TableSetupScrollFreeze(1, 1); // freeze row index column + header row
+    ImGui::TableSetupScrollFreeze(1, 1);
     ImGui::TableSetupColumn("Row", ImGuiTableColumnFlags_WidthFixed | ImGuiTableColumnFlags_DefaultSort, 50.0f);
     for (int c = 0; c < colCount; ++c) {
-        const auto& col = m_table->columns[static_cast<size_t>(c)];
-
-        // Build label with type suffix: "Name  (type)" or "Col N  (type)"
-        std::string baseName = col.name.empty()
-            ? ("Col " + std::to_string(c))
-            : col.name;
-
-        std::string typeSuffix;
-        if (!col.refTable.empty()) {
-            typeSuffix = col.refTable;
-        } else {
-            switch (col.type) {
-            case ColumnType::Bool:       typeSuffix = "bool";     break;
-            case ColumnType::I16:        typeSuffix = "i16";      break;
-            case ColumnType::U16:        typeSuffix = "u16";      break;
-            case ColumnType::I32:        typeSuffix = "i32";      break;
-            case ColumnType::U8:         typeSuffix = "u8";      break;
-            case ColumnType::U32:        typeSuffix = "u32";      break;
-            case ColumnType::F32:        typeSuffix = "f32";      break;
-            case ColumnType::String:     typeSuffix = "string";   break;
-            case ColumnType::Row:        typeSuffix = "row";      break;
-            case ColumnType::ForeignRow: typeSuffix = "rid";      break;
-            case ColumnType::EnumRow:    typeSuffix = "enum";     break;
-            default:                     typeSuffix = "?";        break;
-            }
-        }
-        if (col.isArray)    typeSuffix = "array<" + typeSuffix + ">";
-        if (col.isInterval) typeSuffix += " interval";
-
-        std::string label = baseName + "  (" + typeSuffix + ")";
-
-        float width = (static_cast<size_t>(c) < m_columnWidths.size()) ? m_columnWidths[static_cast<size_t>(c)] : 100.0f;
-        ImGui::TableSetupColumn(label.c_str(), ImGuiTableColumnFlags_WidthFixed, width);
+        ImGui::TableSetupColumn(m_columnHeaders[static_cast<size_t>(c)].c_str(), ImGuiTableColumnFlags_WidthFixed,
+                                m_columnWidths[static_cast<size_t>(c)]);
     }
     ImGui::TableHeadersRow();
 
-    // Handle sort specs from ImGui
     if (ImGuiTableSortSpecs* sortSpecs = ImGui::TableGetSortSpecs()) {
-        if (sortSpecs->SpecsDirty) {
+        if (sortSpecs->SpecsDirty || m_adoptTableSort) {
+            m_adoptTableSort = false;
             if (sortSpecs->SpecsCount > 0) {
                 int specCol = sortSpecs->Specs[0].ColumnIndex;
                 if (specCol == 0) {
-                    // Row index column
                     m_sortColumn = -1;
                 } else {
-                    m_sortColumn = specCol - 1; // offset by 1 for the "Row" column
+                    m_sortColumn = specCol - 1;   // the first ImGui column is "Row"
                 }
                 m_sortAscending = (sortSpecs->Specs[0].SortDirection == ImGuiSortDirection_Ascending);
             } else {
@@ -751,17 +735,14 @@ void DatViewer::RenderTable()
         }
     }
 
-    // Ensure sorted indices are populated
     if (m_sortedIndices.size() != m_rows.size())
         RebuildSortOrder();
 
-    // Use clipper for performance with large tables
     ImGuiListClipper clipper;
     clipper.Begin(static_cast<int>(m_dat.rowCount));
 
-    // Force clipper to include the display index for the target row so we can scroll to it
+    // The clipper must draw the row to scroll to: SetScrollHereY is called beside it.
     if (m_pendingScrollRow >= 0 && m_pendingScrollRow < static_cast<int>(m_dat.rowCount)) {
-        // Find display index for this actual row
         for (size_t di = 0; di < m_sortedIndices.size(); ++di) {
             if (m_sortedIndices[di] == m_pendingScrollRow) {
                 clipper.IncludeItemByIndex(static_cast<int>(di));
@@ -772,14 +753,13 @@ void DatViewer::RenderTable()
 
     while (clipper.Step()) {
         for (int displayIdx = clipper.DisplayStart; displayIdx < clipper.DisplayEnd; ++displayIdx) {
-            // Map display index to actual data row
             int row = (static_cast<size_t>(displayIdx) < m_sortedIndices.size())
                 ? m_sortedIndices[static_cast<size_t>(displayIdx)]
                 : displayIdx;
 
             ImGui::TableNextRow();
 
-            // Blink highlight for navigated row (compare against actual row index)
+            // The row a link went to blinks and fades out.
             if (m_highlightRow == row && m_highlightTimer > 0.0f) {
                 float t = 3.0f - m_highlightTimer;
                 float alpha = (0.3f + 0.2f * sinf(t * 6.0f)) * (m_highlightTimer / 3.0f);
@@ -787,11 +767,9 @@ void DatViewer::RenderTable()
                 ImGui::TableSetBgColor(ImGuiTableBgTarget_RowBg0, hlColor);
             }
 
-            // Row index column — always shows the actual row index
             ImGui::TableSetColumnIndex(0);
             ImGui::TextDisabled("%d", row);
 
-            // Data columns
             for (int c = 0; c < colCount; ++c) {
                 if (!ImGui::TableSetColumnIndex(c + 1))
                     continue;
@@ -803,113 +781,30 @@ void DatViewer::RenderTable()
                     ? m_rows[static_cast<size_t>(row)][static_cast<size_t>(c)]
                     : nullCell;
 
-                std::string cellStr = CellToString(cell, &col);
-
-                // ForeignRow: clickable colored link if refTable is set
                 bool isForeignRow = (col.type == ColumnType::ForeignRow) && !col.refTable.empty();
                 bool isRow = (col.type == ColumnType::Row);
 
-                // Check if this cell is being edited (use actual row index for edit tracking)
                 bool isEditing = m_editState.IsEditing(row, c);
 
                 if (isEditing) {
-                    // Inline editing widget
-                    if (std::holds_alternative<bool>(cell)) {
-                        bool bval = std::get<bool>(cell);
-                        if (ImGui::Checkbox("##edit", &bval)) {
-                            m_rows[static_cast<size_t>(row)][static_cast<size_t>(c)] = bval;
-                            uint64_t key = (static_cast<uint64_t>(row) << 32) | static_cast<uint32_t>(c);
-                            m_modifiedCells.insert(key);
-                            m_editState.Cancel();
-                        }
-                        // Cancel on Escape
-                        if (ImGui::IsKeyPressed(ImGuiKey_Escape))
-                            m_editState.Cancel();
-                    } else if (!std::holds_alternative<CellArray>(cell)) {
-                        ImGui::SetNextItemWidth(-1);
-                        // Auto-focus the input on first frame
-                        if (!ImGui::IsAnyItemActive())
-                            ImGui::SetKeyboardFocusHere();
-                        bool committed = ImGui::InputText("##editcell", m_editState.buf, sizeof(m_editState.buf),
-                            ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
-                        bool cancelled = ImGui::IsKeyPressed(ImGuiKey_Escape);
-                        // Click-away: commit when the input loses focus
-                        if (ImGui::IsItemDeactivated() && !committed && !cancelled)
-                            committed = true;
-
-                        if (committed) {
-                            try {
-                                std::string s(m_editState.buf);
-                                CellValue newVal = cell;
-                                if (col.type == ColumnType::U8) newVal = ParseU8Value(s);
-                                else if (std::holds_alternative<int16_t>(cell)) newVal = static_cast<int16_t>(std::stoi(s));
-                                else if (std::holds_alternative<uint16_t>(cell)) newVal = static_cast<uint16_t>(std::stoul(s, nullptr, 0));
-                                else if (std::holds_alternative<int32_t>(cell)) newVal = static_cast<int32_t>(std::stol(s, nullptr, 0));
-                                else if (std::holds_alternative<uint32_t>(cell)) newVal = static_cast<uint32_t>(std::stoul(s, nullptr, 0));
-                                else if (std::holds_alternative<float>(cell)) newVal = std::stof(s);
-                                else if (std::holds_alternative<std::string>(cell)) newVal = s;
-                                else if (std::holds_alternative<int64_t>(cell)) newVal = static_cast<int64_t>(std::stoll(s));
-                                m_rows[static_cast<size_t>(row)][static_cast<size_t>(c)] = newVal;
-                                uint64_t key = (static_cast<uint64_t>(row) << 32) | static_cast<uint32_t>(c);
-                                m_modifiedCells.insert(key);
-                            } catch (...) { /* invalid input, keep old value */ }
-                            m_editState.Cancel();
-                        }
-                        if (cancelled) m_editState.Cancel();
-                    }
+                    RenderInlineEdit(row, c, cell, col);
                 } else {
-                    // Modified cell highlight
-                    uint64_t key = (static_cast<uint64_t>(row) << 32) | static_cast<uint32_t>(c);
-                    if (m_modifiedCells.count(key)) {
+                    if (m_modifiedCells.count(CellKey(row, c))) {
                         ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg,
                             ImGui::GetColorU32(ImVec4(1.0f, 1.0f, 0.0f, 0.15f)));
                     }
 
-                    // Bug fix (Phase 7 UX): capture the full cell rect up-front so
-                    // we can hit-test single/double/right-click against the ENTIRE
-                    // cell area — not just the last-submitted content widget (which
-                    // was causing Bug 1 where only the trailing ']' of an array was
-                    // clickable for the context menu, and Bug 2 where right-click
-                    // only worked on string/primitive text glyphs, not whitespace).
-                    // Content widgets render normally and retain their own click
-                    // handling (ForeignRow link, hyperlink Ctrl+Click, array '>'
-                    // toggle) because we do the cell-wide hit-test AFTER content
-                    // submission via IsMouseHoveringRect against the computed cell
-                    // rect, gated by IsWindowHovered to avoid phantom hits through
-                    // overlaying windows/popups.
+                    // Clicks are tested against the whole cell, after its content is drawn: an item
+                    // test sees only the last widget, for example the closing "]" of an array. The
+                    // widgets inside keep their own clicks (links, the array toggle).
                     const ImVec2 cellStartPos = ImGui::GetCursorScreenPos();
                     const float cellAvailW = ImGui::GetContentRegionAvail().x;
 
-                    // Detect path-valued string cells that resolve to a real
-                    // GGPK entry — rendered as a clickable blue hyperlink.
-                    // Additionally (T6), detect cells whose schema declares a
-                    // file-reference (col.refFile / col.refFiles) but whose
-                    // value does NOT resolve in the tree → red warning render.
-                    bool isPathLink = false;
-                    bool hasMissingFileRef = false;
-                    const bool hasSchemaFileRef = !col.refFile.empty() || !col.refFiles.empty();
-                    if (!isForeignRow && !isRow &&
-                        std::holds_alternative<std::string>(cell)) {
-                        const auto& s = std::get<std::string>(cell);
-                        if (s != "null") {
-                            const bool heuristic = IsLikelyGGPKPath(s);
-                            if (hasSchemaFileRef || heuristic) {
-                                // See note at RenderArrayItem's existence
-                                // check: we use GGPKManager because its path
-                                // cache covers bundle contents (VirtualTree
-                                // does not).
-                                const bool exists = m_ggpkManager
-                                    && (m_ggpkManager->FindNodeByPath(s) != nullptr);
-                                if (exists) {
-                                    isPathLink = true;
-                                } else if (hasSchemaFileRef) {
-                                    hasMissingFileRef = true;
-                                }
-                            }
-                        }
-                    }
+                    PathState pathState = PathState::Plain;
+                    std::string pathTarget;
+                    if (const auto* text = std::get_if<std::string>(&cell))
+                        pathState = ClassifyPath(*text, col, pathTarget);
 
-                    // Display logic
                     if (isForeignRow && std::holds_alternative<int64_t>(cell)) {
                         int64_t rowRef = std::get<int64_t>(cell);
                         if (rowRef >= 0) {
@@ -917,11 +812,9 @@ void DatViewer::RenderTable()
                             ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
                             ImGui::PushStyleColor(ImGuiCol_HeaderHovered, ImVec4(0.4f, 0.8f, 1.0f, 0.15f));
                             char linkId[256];
-                            snprintf(linkId, sizeof(linkId), "%s##fk_%d_%d", cellStr.c_str(), row, c);
-                            if (ImGui::Selectable(linkId, false, ImGuiSelectableFlags_None)) {
-                                pendingNavPath = col.refTable + ".datc64";
-                                pendingNavRow = static_cast<int>(rowRef);
-                            }
+                            snprintf(linkId, sizeof(linkId), "%lld##fk_%d_%d", (long long)rowRef, row, c);
+                            if (ImGui::Selectable(linkId, false, ImGuiSelectableFlags_None))
+                                FollowRow(col.refTable, rowRef);
                             ImGui::PopStyleColor(3);
 
                             if (ImGui::IsItemHovered()) {
@@ -932,69 +825,34 @@ void DatViewer::RenderTable()
                             ImGui::TextDisabled("<null>");
                         }
                     } else if (isRow && std::holds_alternative<int64_t>(cell)) {
-                        // Self-referencing row index — show in a slightly different color
                         int64_t rowRef = std::get<int64_t>(cell);
                         if (rowRef >= 0) {
-                            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.9f, 0.8f, 0.5f, 1.0f));
-                            ImGui::TextUnformatted(cellStr.c_str());
-                            ImGui::PopStyleColor();
+                            ImGui::TextColored(ImVec4(0.9f, 0.8f, 0.5f, 1.0f), "%lld", (long long)rowRef);
                         } else {
-                            ImGui::TextDisabled("%s", cellStr.c_str());
+                            ImGui::TextDisabled("<null>");
                         }
                     } else if (std::holds_alternative<std::monostate>(cell)) {
                         ImGui::TextDisabled("<null>");
                     } else if (std::holds_alternative<std::string>(cell) &&
                                std::get<std::string>(cell) == "null") {
                         ImGui::TextDisabled("null");
-                    } else if (isPathLink) {
-                        const auto& s = std::get<std::string>(cell);
-                        ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "%s", s.c_str());
-                        if (ImGui::IsItemHovered()) {
-                            ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-                            ImGui::SetTooltip("Ctrl+Click to navigate to %s", s.c_str());
-                        }
-                        if (ImGui::IsItemClicked() && ImGui::GetIO().KeyCtrl) {
-                            pendingNavPath = s;
-                            pendingNavRow  = -1;
-                        }
-                    } else if (hasMissingFileRef) {
-                        // T6: schema declares file-ref but value does not
-                        // resolve in the GGPK → red warning render.
-                        const auto& s = std::get<std::string>(cell);
-                        ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.4f, 0.4f, 1.0f));
-                        const char* prefix = m_fa6Available ? ICON_FA_TRIANGLE_EXCLAMATION " " : "[!] ";
-                        ImGui::Text("%s%s", prefix, s.c_str());
-                        ImGui::PopStyleColor();
-                        if (ImGui::IsItemHovered()) {
-                            const char* hint = !col.refFile.empty()
-                                ? col.refFile.c_str()
-                                : (!col.refFiles.empty() ? col.refFiles.front().c_str() : "file reference");
-                            RenderMissingFileRefTooltip(s, hint);
-                        }
+                    } else if (pathState != PathState::Plain) {
+                        RenderPathCell(pathState, std::get<std::string>(cell), pathTarget, col);
                     } else if (std::holds_alternative<CellArray>(cell)) {
-                        RenderCellArray(std::get<CellArray>(cell), &col, row, c);
+                        RenderCellArray(std::get<CellArray>(cell), col, row, c);
+                    } else if (const auto* text = std::get_if<std::string>(&cell)) {
+                        ImGui::TextUnformatted(text->c_str());
                     } else {
-                        ImGui::TextUnformatted(cellStr.c_str());
+                        ImGui::TextUnformatted(DisplayText(cell, c).c_str());
                     }
 
-                    // Build the full cell rect from the start pos + available width,
-                    // using the end cursor Y to cover vertical content extent. This
-                    // is the hit-test area for Bug 1 / Bug 2 fixes.
                     const float cellEndY = ImGui::GetCursorScreenPos().y;
                     const float cellRectY1 = (std::max)(cellEndY,
                         cellStartPos.y + ImGui::GetTextLineHeightWithSpacing());
                     const ImVec2 cellRectMin = cellStartPos;
                     const ImVec2 cellRectMax(cellStartPos.x + cellAvailW, cellRectY1);
 
-                    // T8 (fixed): right-click context menu now opens whenever the
-                    // mouse is inside the cell rect — covers empty whitespace AND
-                    // any non-interactive text glyphs. Sub-widgets (ForeignRow link,
-                    // array '>' toggle) only consume LEFT clicks; right-click is not
-                    // swallowed by any existing child widget, so a plain rect test
-                    // is sufficient. IsMouseHoveringRect alone disregards window
-                    // ordering / popup-blocking, so we AND it with IsWindowHovered()
-                    // to prevent phantom hits through an overlaying popup / another
-                    // ImGui window.
+                    // The rectangle test alone would also answer through a popup or window on top.
                     const bool cellHovered = ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows)
                         && ImGui::IsMouseHoveringRect(cellRectMin, cellRectMax);
 
@@ -1005,45 +863,20 @@ void DatViewer::RenderTable()
                     {
                         ImGui::OpenPopup(popupId);
                     }
-                    // Bind the popup body (menu items) to the per-cell ID.
                     RenderCellContextMenu(row, c, cell, col);
 
-                    // T7: single left-click selects. The hyperlink Ctrl+Click still
-                    // runs above via its own IsItemClicked && KeyCtrl path; we guard
-                    // on !KeyCtrl here so Ctrl+Click on a hyperlink only navigates
-                    // (doesn't accidentally also change selection). Non-Ctrl clicks
-                    // anywhere in the cell (including on top of a ForeignRow link
-                    // or array toggle) also select — which is desirable behavior.
+                    // A click selects, also on a row link or an array toggle. Ctrl+Click only
+                    // follows a path link (RenderPathCell).
                     if (cellHovered && ImGui::IsMouseClicked(ImGuiMouseButton_Left)
                         && !ImGui::GetIO().KeyCtrl)
                     {
                         m_selectedCell = { row, c };
-                        if (m_editor.IsOpen()) {
-                            if (m_editor.PromptDirtyConfirm(row, c)) {
-                                RebindEditorTo(row, c);
-                            }
-                        }
+                        if (m_editor.IsOpen()) ShowInPanel(row, c);
                     }
-                    // T7: double-click edits primitives / opens panel for complex.
                     if (cellHovered && ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                        const bool isFileRefString =
-                            (col.type == ColumnType::String &&
-                             (!col.refFile.empty() || !col.refFiles.empty()));
-                        const bool isPrimitive =
-                            !std::holds_alternative<CellArray>(cell) &&
-                            col.type != ColumnType::ForeignRow &&
-                            col.type != ColumnType::Row &&
-                            !isFileRefString;
-                        if (isPrimitive) {
-                            m_editState.Begin(row, c, cellStr);
-                        } else {
-                            if (!m_editor.IsOpen() || m_editor.PromptDirtyConfirm(row, c)) {
-                                RebindEditorTo(row, c);
-                            }
-                        }
+                        BeginEdit(row, c, cell, col);
                     }
 
-                    // T7: selection highlight — blue border drawn over the cell rect.
                     if (m_selectedCell.row == row && m_selectedCell.col == c) {
                         ImGui::GetWindowDrawList()->AddRect(
                             cellRectMin, cellRectMax,
@@ -1053,7 +886,6 @@ void DatViewer::RenderTable()
                 }
             }
 
-            // Scroll to target row AFTER row content is laid out (compare actual row index)
             if (m_pendingScrollRow == row) {
                 ImGui::SetScrollHereY(0.5f);
                 m_pendingScrollRow = -1;
@@ -1063,79 +895,112 @@ void DatViewer::RenderTable()
 
     clipper.End();
     ImGui::EndTable();
+    ImGui::PopID();
 }
 
-// ---------------------------------------------------------------------------
-// ComputeColumnWidths
-// ---------------------------------------------------------------------------
+void DatViewer::SetCell(int row, int col, CellValue value, bool modified)
+{
+    if (static_cast<size_t>(row) >= m_rows.size()) return;
+    if (static_cast<size_t>(col) >= m_rows[static_cast<size_t>(row)].size()) return;
+    CellValue& cell = m_rows[static_cast<size_t>(row)][static_cast<size_t>(col)];
+    cell = std::move(value);
+    if (modified) m_modifiedCells.insert(CellKey(row, col));
+    else m_modifiedCells.erase(CellKey(row, col));
+    m_editor.OnCellChanged(row, col, cell);
+}
 
-void DatViewer::ComputeColumnWidths()
+// Shows the cell in the side panel, after the panel's question when it holds another cell's edit.
+void DatViewer::ShowInPanel(int row, int col)
+{
+    if (m_editor.IsShowing(row, col)) return;
+    if (m_editor.IsOpen() && !m_editor.PromptDirtyConfirm(row, col)) return;
+    RebindEditorTo(row, col);
+}
+
+void DatViewer::BeginEdit(int row, int col, const CellValue& cell, const ColumnDef& colDef)
+{
+    if (IsInlineEditable(colDef))
+        m_editState.Begin(row, col, CellText::EditText(cell, ShowsHex(colDef)));
+    else
+        ShowInPanel(row, col);
+}
+
+// The field drawn in place of the edited cell. Enter and a click elsewhere take the text.
+void DatViewer::RenderInlineEdit(int row, int col, const CellValue& cell, const ColumnDef& colDef)
+{
+    const bool escape = ImGui::IsKeyPressed(ImGuiKey_Escape);
+    if (colDef.type == ColumnType::Bool) {
+        bool value = std::holds_alternative<bool>(cell) && std::get<bool>(cell);
+        if (ImGui::Checkbox("##edit", &value)) {
+            SetCell(row, col, value, true);
+            m_editState.Cancel();
+        } else if (escape) {
+            m_editState.Cancel();
+        }
+        return;
+    }
+
+    ImGui::SetNextItemWidth(-1);
+    // In the first frame, and again when a refused text was left.
+    if (!ImGui::IsAnyItemActive())
+        ImGui::SetKeyboardFocusHere();
+    const bool invalid = m_editState.invalid;
+    if (invalid) ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.5f, 0.1f, 0.1f, 0.6f));
+    const bool entered = InputTextString("##editcell", m_editState.text,
+        ImGuiInputTextFlags_EnterReturnsTrue | ImGuiInputTextFlags_AutoSelectAll);
+    if (invalid) ImGui::PopStyleColor();
+
+    if (escape) {
+        m_editState.text = m_editState.initial;
+        CommitInlineEdit();
+    } else if (entered || ImGui::IsItemDeactivated()) {
+        CommitInlineEdit();
+    }
+}
+
+// Ends the inline edit: a changed text becomes the cell's value. False when it is no value of the
+// column: the field stays open then.
+bool DatViewer::CommitInlineEdit()
+{
+    if (m_editState.HasChange()) {
+        const ColumnDef& colDef = m_table->columns[static_cast<size_t>(m_editState.col)];
+        CellValue value;
+        if (!CellText::Parse(colDef.type, m_editState.text, value)) {
+            m_editState.invalid = true;
+            SetStatus("\"" + m_editState.text + "\" does not fit this column: type " + CellText::Expected(colDef.type) +
+                      ", or press Esc to keep the old value.", true);
+            return false;
+        }
+        SetCell(m_editState.row, m_editState.col, std::move(value), true);
+    }
+    if (m_editState.invalid) SetStatus({}, false);
+    m_editState.Cancel();
+    return true;
+}
+
+void DatViewer::MeasureColumns()
 {
     if (!m_table) return;
     m_columnWidths.resize(m_table->columns.size());
+    m_columnHeaders.resize(m_table->columns.size());
     for (size_t col = 0; col < m_table->columns.size(); ++col) {
         const auto& colDef = m_table->columns[col];
 
-        // Build the same header text used in Render (name + type suffix)
-        std::string baseName = colDef.name.empty() ? ("Col " + std::to_string(col)) : colDef.name;
-        std::string typeSuffix;
-        if (!colDef.refTable.empty()) {
-            typeSuffix = colDef.refTable;
-        } else {
-            switch (colDef.type) {
-            case ColumnType::Bool:       typeSuffix = "bool";   break;
-            case ColumnType::I16:        typeSuffix = "i16";    break;
-            case ColumnType::U16:        typeSuffix = "u16";    break;
-            case ColumnType::I32:        typeSuffix = "i32";    break;
-            case ColumnType::U8:         typeSuffix = "u8";    break;
-            case ColumnType::U32:        typeSuffix = "u32";    break;
-            case ColumnType::F32:        typeSuffix = "f32";    break;
-            case ColumnType::String:     typeSuffix = "string"; break;
-            case ColumnType::Row:        typeSuffix = "row";    break;
-            case ColumnType::ForeignRow: typeSuffix = "rid";    break;
-            case ColumnType::EnumRow:    typeSuffix = "enum";   break;
-            default:                     typeSuffix = "?";      break;
-            }
-        }
-        if (colDef.isArray)    typeSuffix = "array<" + typeSuffix + ">";
-        if (colDef.isInterval) typeSuffix += " interval";
-        std::string headerText = baseName + "  (" + typeSuffix + ")";
+        const std::string name = colDef.name.empty() ? ("Col " + std::to_string(col)) : colDef.name;
+        const std::string& headerText = m_columnHeaders[col] = name + "  (" + TypeLabel(colDef) + ")";
 
-        // Header width + sort arrow space
         float maxW = ImGui::CalcTextSize(headerText.c_str()).x + 32.0f;
 
-        // Sample data rows (cap at 200 for performance)
         size_t sampleLimit = std::min(m_rows.size(), static_cast<size_t>(200));
         for (size_t row = 0; row < sampleLimit; ++row) {
             if (col < m_rows[row].size()) {
-                std::string text = CellToString(m_rows[row][col], &colDef);
+                std::string text = DisplayText(m_rows[row][col], static_cast<int>(col));
                 float w = ImGui::CalcTextSize(text.c_str()).x + 16.0f;
                 if (w > maxW) maxW = w;
             }
         }
         m_columnWidths[col] = std::clamp(maxW, 60.0f, 400.0f);
     }
-}
-
-// ---------------------------------------------------------------------------
-// ExportJSON
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// CellValueToJson — shared helper used by ExportJSON and CopyRowAsJson (T9).
-// Hash columns (name contains "hash") are serialized as hex strings so that
-// signed/unsigned interpretation is unambiguous in the exported JSON.
-// ---------------------------------------------------------------------------
-
-nlohmann::json DatViewer::CellValueToJson(const CellValue& val, bool isHash) const
-{
-    return DatExport::CellValueToJson(val, isHash);
-}
-
-void DatViewer::ExportJSON(const std::string& path) const
-{
-    if (!m_table) return;
-    DatExport::WriteJson(PathUtils::FromUtf8(path), m_dat, *m_table, m_rows);
 }
 
 void DatViewer::ScrollToRow(int row) {
@@ -1146,68 +1011,18 @@ void DatViewer::ScrollToRow(int row) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// RebuildSortOrder — creates sorted index mapping
-// ---------------------------------------------------------------------------
-
 void DatViewer::RebuildSortOrder()
 {
-    m_sortedIndices.resize(m_rows.size());
-    for (size_t i = 0; i < m_rows.size(); ++i)
-        m_sortedIndices[i] = static_cast<int>(i);
-
     if (m_sortColumn < 0 || !m_table || static_cast<size_t>(m_sortColumn) >= m_table->columns.size()) {
-        // Default: sort by row index
+        m_sortedIndices.resize(m_rows.size());
+        std::iota(m_sortedIndices.begin(), m_sortedIndices.end(), 0);
         if (!m_sortAscending)
             std::reverse(m_sortedIndices.begin(), m_sortedIndices.end());
         return;
     }
-
-    const int col = m_sortColumn;
-    const bool asc = m_sortAscending;
-
-    std::stable_sort(m_sortedIndices.begin(), m_sortedIndices.end(),
-        [&](int a, int b) -> bool {
-            const auto& rowA = m_rows[static_cast<size_t>(a)];
-            const auto& rowB = m_rows[static_cast<size_t>(b)];
-            size_t ci = static_cast<size_t>(col);
-
-            bool aHas = ci < rowA.size();
-            bool bHas = ci < rowB.size();
-            if (!aHas && !bHas) return false;
-            if (!aHas) return asc;
-            if (!bHas) return !asc;
-
-            const auto& va = rowA[ci];
-            const auto& vb = rowB[ci];
-
-            // monostate (null) sorts last
-            bool aNull = std::holds_alternative<std::monostate>(va);
-            bool bNull = std::holds_alternative<std::monostate>(vb);
-            if (aNull && bNull) return false;
-            if (aNull) return false; // nulls always last
-            if (bNull) return true;
-
-            // Compare by converting to string for simplicity (handles all types)
-            std::string sa = CellToString(va, &m_table->columns[ci]);
-            std::string sb = CellToString(vb, &m_table->columns[ci]);
-
-            // Try numeric comparison first
-            try {
-                double da = std::stod(sa);
-                double db = std::stod(sb);
-                return asc ? (da < db) : (da > db);
-            } catch (...) {}
-
-            // Fall back to lexicographic
-            int cmp = sa.compare(sb);
-            return asc ? (cmp < 0) : (cmp > 0);
-        });
+    const size_t col = static_cast<size_t>(m_sortColumn);
+    m_sortedIndices = DatTableOrder::Sorted(m_rows, col, m_table->columns[col], ShowsHex(m_table->columns[col]), m_sortAscending);
 }
-
-// ---------------------------------------------------------------------------
-// RenderSchemaTab — color-coded type definition display
-// ---------------------------------------------------------------------------
 
 void DatViewer::RenderSchemaTab()
 {
@@ -1216,13 +1031,12 @@ void DatViewer::RenderSchemaTab()
         return;
     }
 
-    static const ImVec4 colKeyword  = ImVec4(0.88f, 0.42f, 0.46f, 1.0f); // "type" keyword — red
-    static const ImVec4 colTypeName = ImVec4(0.38f, 0.69f, 0.94f, 1.0f); // type name — blue
-    static const ImVec4 colRef      = ImVec4(0.90f, 0.75f, 0.48f, 1.0f); // type references — yellow
-    static const ImVec4 colPunct    = ImVec4(0.42f, 0.45f, 0.52f, 1.0f); // punctuation — grey
-    static const ImVec4 colDimmed   = ImVec4(0.50f, 0.50f, 0.50f, 1.0f); // (interval) — dimmed
+    static const ImVec4 colKeyword  = ImVec4(0.88f, 0.42f, 0.46f, 1.0f); // the "type" keyword, red
+    static const ImVec4 colTypeName = ImVec4(0.38f, 0.69f, 0.94f, 1.0f); // type names, blue
+    static const ImVec4 colRef      = ImVec4(0.90f, 0.75f, 0.48f, 1.0f); // references to other tables, yellow
+    static const ImVec4 colPunct    = ImVec4(0.42f, 0.45f, 0.52f, 1.0f); // punctuation, grey
+    static const ImVec4 colDimmed   = ImVec4(0.50f, 0.50f, 0.50f, 1.0f); // "(interval)"
 
-    // "type TableName {"
     ImGui::TextColored(colKeyword, "type");
     ImGui::SameLine(0.0f, 4.0f);
     ImGui::TextColored(colTypeName, "%s", m_table->name.c_str());
@@ -1232,7 +1046,6 @@ void DatViewer::RenderSchemaTab()
     ImGui::Indent(16.0f);
 
     for (const auto& col : m_table->columns) {
-        // Resolve type string
         std::string typeStr;
         if (!col.refTable.empty()) {
             typeStr = col.refTable;
@@ -1253,7 +1066,6 @@ void DatViewer::RenderSchemaTab()
             }
         }
 
-        // Field name (default text color)
         const std::string& fieldName = col.name.empty()
             ? ("_col" + std::to_string(col.index))
             : col.name;
@@ -1262,11 +1074,9 @@ void DatViewer::RenderSchemaTab()
         ImGui::TextColored(colPunct, ":");
         ImGui::SameLine(0.0f, 4.0f);
 
-        // Type — array<type> or plain type
         if (col.isArray) {
             ImGui::TextColored(colPunct, "array<");
             ImGui::SameLine(0.0f, 0.0f);
-            // If refTable set, treat type as a reference (yellow); otherwise primitive (blue)
             if (!col.refTable.empty())
                 ImGui::TextColored(colRef, "%s", typeStr.c_str());
             else
@@ -1280,7 +1090,6 @@ void DatViewer::RenderSchemaTab()
                 ImGui::TextColored(colTypeName, "%s", typeStr.c_str());
         }
 
-        // Optional (interval) annotation
         if (col.isInterval) {
             ImGui::SameLine(0.0f, 6.0f);
             ImGui::TextColored(colDimmed, "(interval)");
@@ -1297,137 +1106,64 @@ void DatViewer::RenderSchemaTab()
     ImGui::Text("Columns: %zu", m_table->columns.size());
 }
 
-// ---------------------------------------------------------------------------
-// Phase 3 / T8-T9 — Cell clipboard & context-menu helpers
-// ---------------------------------------------------------------------------
-
 void DatViewer::CopyCellToClipboard(const CellValue& val, const ColumnDef& colDef)
 {
-    // Wire format: "dat:<type>:<payload>". Array encoding is a simple
-    // "[a,b,c]" — no JSON escaping (v1). Paste only accepts primitives.
-    std::string out;
-    if (std::holds_alternative<std::monostate>(val)) {
+    // "dat:<type>:<value>". An array is "[a,b,c]" without escaping: paste takes only single values.
+    std::string out = std::string("dat:") + ClipboardType(colDef.type) + ":";
+    const auto* rowRef = std::get_if<int64_t>(&val);
+    if (std::holds_alternative<std::monostate>(val) || (rowRef && *rowRef < 0)) {
         out = "dat:null:";
-    } else if (std::holds_alternative<bool>(val)) {
-        out = std::string("dat:bool:") + (std::get<bool>(val) ? "true" : "false");
-    } else if (std::holds_alternative<int16_t>(val)) {
-        out = "dat:i16:" + std::to_string(std::get<int16_t>(val));
-    } else if (std::holds_alternative<uint16_t>(val)) {
-        out = "dat:u16:" + std::to_string(std::get<uint16_t>(val));
-    } else if (std::holds_alternative<int32_t>(val)) {
-        out = "dat:i32:" + std::to_string(std::get<int32_t>(val));
-    } else if (std::holds_alternative<uint32_t>(val)) {
-        out = std::string(colDef.type == ColumnType::U8 ? "dat:u8:" : "dat:u32:")
-            + std::to_string(std::get<uint32_t>(val));
-    } else if (std::holds_alternative<float>(val)) {
-        char fb[64];
-        snprintf(fb, sizeof(fb), "%.9g", std::get<float>(val));
-        out = std::string("dat:f32:") + fb;
-    } else if (std::holds_alternative<std::string>(val)) {
-        out = "dat:string:" + std::get<std::string>(val);
-    } else if (std::holds_alternative<int64_t>(val)) {
-        if (colDef.type == ColumnType::ForeignRow) {
-            out = "dat:foreignrow:table=" + colDef.refTable +
-                  ";row=" + std::to_string(std::get<int64_t>(val));
-        } else {
-            out = "dat:row:" + std::to_string(std::get<int64_t>(val));
-        }
-    } else if (std::holds_alternative<CellArray>(val)) {
-        // Determine inner type label once for the header.
-        std::string innerType;
-        switch (colDef.type) {
-        case ColumnType::Bool:       innerType = "bool";   break;
-        case ColumnType::I16:        innerType = "i16";    break;
-        case ColumnType::U16:        innerType = "u16";    break;
-        case ColumnType::I32: case ColumnType::EnumRow: innerType = "i32"; break;
-        case ColumnType::U8:         innerType = "u8";    break;
-        case ColumnType::U32:        innerType = "u32";    break;
-        case ColumnType::F32:        innerType = "f32";    break;
-        case ColumnType::String:     innerType = "string"; break;
-        case ColumnType::Row:        innerType = "row";    break;
-        case ColumnType::ForeignRow: innerType = "foreignrow"; break;
-        default:                     innerType = "unknown"; break;
-        }
-        const auto& arr = std::get<CellArray>(val);
-        out = "dat:array<" + innerType + ">:[";
-        for (size_t i = 0; i < arr.items.size(); ++i) {
+    } else if (const auto* arr = std::get_if<CellArray>(&val)) {
+        out = std::string("dat:array<") + ClipboardType(colDef.type) + ">:[";
+        for (size_t i = 0; i < arr->items.size(); ++i) {
             if (i > 0) out += ",";
-            out += CellToString(arr.items[i], &colDef);
+            out += DatExport::CellToString(arr->items[i], &colDef);
         }
         out += "]";
+    } else {
+        if (colDef.type == ColumnType::ForeignRow) out += "table=" + colDef.refTable + ";row=";
+        out += CellText::EditText(val, false);
     }
     ImGui::SetClipboardText(out.c_str());
 }
 
-bool DatViewer::PasteCellFromClipboard(int row, int col, const ColumnDef& colDef)
+std::string DatViewer::PasteCellFromClipboard(int row, int col, const ColumnDef& colDef)
 {
     const char* raw = ImGui::GetClipboardText();
-    if (!raw) return false;
-    std::string s(raw);
-    if (s.rfind("dat:", 0) != 0) return false;
+    const std::string s = raw ? raw : "";
+    const size_t typeEnd = s.rfind("dat:", 0) == 0 ? s.find(':', 4) : std::string::npos;
+    if (typeEnd == std::string::npos) return "the clipboard holds no copied cell";
+    const std::string type = s.substr(4, typeEnd - 4);
+    std::string payload    = s.substr(typeEnd + 1);
 
-    // "dat:<type>:<payload>"
-    auto firstColon = s.find(':', 4);
-    if (firstColon == std::string::npos) return false;
-    const std::string type    = s.substr(4, firstColon - 4);
-    const std::string payload = s.substr(firstColon + 1);
+    if (colDef.isArray || type.rfind("array<", 0) == 0) return "arrays cannot be pasted";
 
-    if (static_cast<size_t>(row) >= m_rows.size()) return false;
-    if (static_cast<size_t>(col) >= m_rows[static_cast<size_t>(row)].size()) return false;
-
-    // Array paste not supported in v1 — refuse with a log.
-    if (type.rfind("array<", 0) == 0 || colDef.isArray) {
-        OutputDebugStringA("[GGPKExp/DatViewer] Paste rejected: array types not supported in v1\n");
-        return false;
-    }
-
-    CellValue newVal;
-    try {
-        if (type == "null") {
-            newVal = std::monostate{};
-        } else if (type == "bool" && colDef.type == ColumnType::Bool) {
-            newVal = (payload == "true" || payload == "1");
-        } else if (type == "i16" && colDef.type == ColumnType::I16) {
-            newVal = static_cast<int16_t>(std::stoi(payload));
-        } else if (type == "u16" && colDef.type == ColumnType::U16) {
-            newVal = static_cast<uint16_t>(std::stoul(payload, nullptr, 0));
-        } else if (type == "i32" &&
-                   (colDef.type == ColumnType::I32 || colDef.type == ColumnType::EnumRow)) {
-            newVal = static_cast<int32_t>(std::stol(payload, nullptr, 0));
-        } else if (type == "u32" && colDef.type == ColumnType::U32) {
-            newVal = static_cast<uint32_t>(std::stoul(payload, nullptr, 0));
-        } else if (type == "u8" && colDef.type == ColumnType::U8) {
-            newVal = ParseU8Value(payload);
-        } else if (type == "f32" && colDef.type == ColumnType::F32) {
-            newVal = std::stof(payload);
-        } else if (type == "string" && colDef.type == ColumnType::String) {
-            newVal = payload;
-        } else if (type == "row" && colDef.type == ColumnType::Row) {
-            newVal = static_cast<int64_t>(std::stoll(payload));
-        } else if (type == "foreignrow" && colDef.type == ColumnType::ForeignRow) {
-            auto rowPos = payload.find("row=");
-            if (rowPos == std::string::npos) return false;
-            newVal = static_cast<int64_t>(std::stoll(payload.substr(rowPos + 4)));
-        } else {
-            return false; // type mismatch
+    const std::string wanted = ClipboardType(colDef.type);
+    CellValue value;
+    if (type == "null") {
+        // Only a row reference has a null of its own: any other column would save it as 0.
+        if (colDef.type != ColumnType::Row && colDef.type != ColumnType::ForeignRow)
+            return "this column (" + wanted + ") cannot be empty";
+    } else {
+        if (type != wanted) return "the copied value (" + type + ") does not fit this column (" + wanted + ")";
+        if (colDef.type == ColumnType::ForeignRow) {
+            // "table=<name>;row=<n>"
+            const size_t rowPos = payload.find(";row=");
+            if (payload.rfind("table=", 0) != 0 || rowPos == std::string::npos) return "the copied value is not complete";
+            const std::string table = payload.substr(6, rowPos - 6);
+            if (!table.empty() && !colDef.refTable.empty() && !SameTable(table, colDef.refTable))
+                return "it is a row of " + table + ", this column refers to " + colDef.refTable;
+            payload.erase(0, rowPos + 5);
         }
-    } catch (...) {
-        return false; // malformed payload
+        if (!CellText::Parse(colDef.type, payload, value)) return "\"" + payload + "\" does not fit this column (" + wanted + ")";
     }
-
-    m_rows[static_cast<size_t>(row)][static_cast<size_t>(col)] = std::move(newVal);
-    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(row)) << 32)
-                 | static_cast<uint32_t>(col);
-    m_modifiedCells.insert(key);
-    return true;
+    SetCell(row, col, std::move(value), true);
+    return {};
 }
 
 void DatViewer::ClearCell(int row, int col, const ColumnDef& colDef)
 {
-    if (static_cast<size_t>(row) >= m_rows.size()) return;
-    if (static_cast<size_t>(col) >= m_rows[static_cast<size_t>(row)].size()) return;
-
-    CellValue& v = m_rows[static_cast<size_t>(row)][static_cast<size_t>(col)];
+    CellValue v;   // Row and ForeignRow: no row
     if (colDef.isArray) {
         v = CellArray{};
     } else {
@@ -1440,13 +1176,10 @@ void DatViewer::ClearCell(int row, int col, const ColumnDef& colDef)
         case ColumnType::U32:        v = uint32_t(0); break;
         case ColumnType::F32:        v = 0.0f; break;
         case ColumnType::String:     v = std::string{}; break;
-        case ColumnType::Row: case ColumnType::ForeignRow: v = int64_t(-1); break;
         default: break;
         }
     }
-    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(row)) << 32)
-                 | static_cast<uint32_t>(col);
-    m_modifiedCells.insert(key);
+    SetCell(row, col, std::move(v), true);
 }
 
 void DatViewer::RevertCell(int row, int col)
@@ -1455,79 +1188,44 @@ void DatViewer::RevertCell(int row, int col)
     if (static_cast<size_t>(col) >= m_table->columns.size()) return;
     if (static_cast<size_t>(row) >= m_rows.size()) return;
 
-    // Re-decode the original value from m_dat.rawData (raw bytes are not
-    // modified until Save, so this restores the on-disk value).
+    // Re-decode the value from m_dat: the bytes of the last save (or of the load or the import).
     uint32_t colOff = 0;
     for (size_t k = 0; k < static_cast<size_t>(col); ++k)
         colOff += static_cast<uint32_t>(GetColumnByteSize(m_table->columns[k]));
-
-    m_rows[static_cast<size_t>(row)][static_cast<size_t>(col)] =
-        DecodeCell(m_dat, static_cast<uint32_t>(row), colOff,
-                   m_table->columns[static_cast<size_t>(col)]);
-
-    uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(row)) << 32)
-                 | static_cast<uint32_t>(col);
-    m_modifiedCells.erase(key);
+    SetCell(row, col, DecodeCell(m_dat, static_cast<uint32_t>(row), colOff, m_table->columns[static_cast<size_t>(col)]), false);
 }
 
-// Diagnostic tooltip for missing file-ref cells (Release-visible).
-// Shows the exact query/lowered path and up to 3 similar keys so users can
-// report what's happening without needing a Debug build. Similar-key scan
-// goes through GGPKManager::ForEachFile so it covers BOTH loose GGPK files
-// AND bundle2 contents — matching the existence check above.
-void DatViewer::RenderMissingFileRefTooltip(const std::string& s, const char* schemaHint)
+// The tooltip of a red file reference. Up to three files that start like the path help to see what
+// it should have been; the archive is searched for them once per path, when the mouse has rested
+// on the cell (a path nothing starts like takes a walk over every file).
+void DatViewer::RenderMissingFileRefTooltip(const std::string& s, const ColumnDef& col)
 {
-    std::string lowered;
-    lowered.reserve(s.size());
-    for (char ch : s)
-        lowered.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-
-    const size_t prefixLen = (std::min)(static_cast<size_t>(12), lowered.size());
-    const std::string prefix = lowered.substr(0, prefixLen);
-
-    // Scan the full GGPKManager index (loose + bundles) for up to 3 keys
-    // sharing the lowered prefix. O(N) one-shot scan — acceptable on a
-    // user-triggered tooltip; still aborts early after 3 hits.
-    std::vector<std::string> similar;
-    size_t totalPaths = 0;
-    if (m_ggpkManager) {
-        m_ggpkManager->ForEachFile(
-            [&](const std::string& fullPath, int64_t /*fileSize*/, void* /*nodePtr*/) {
-                ++totalPaths;
-                if (similar.size() >= 3) return;
-                if (fullPath.size() < prefix.size()) return;
-                // Case-insensitive prefix match.
-                for (size_t i = 0; i < prefix.size(); ++i) {
-                    char c = static_cast<char>(std::tolower(static_cast<unsigned char>(fullPath[i])));
-                    if (c != prefix[i]) return;
-                }
-                similar.push_back(fullPath);
-            });
+    const std::string prefix = FileRefPath::LowerCopy(std::string_view(s).substr(0, 12));
+    if (s != m_missingRefQuery && m_ggpkManager &&
+        ImGui::IsItemHovered(ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay)) {
+        m_missingRefQuery = s;
+        m_missingRefSimilar.clear();
+        m_ggpkManager->ForEachFile([&](const std::string& fullPath, int64_t /*fileSize*/, void* /*nodePtr*/) {
+            if (FileRefPath::StartsWithNoCase(fullPath, prefix)) m_missingRefSimilar.push_back(fullPath);
+            return m_missingRefSimilar.size() < 3;
+        });
     }
 
     ImGui::BeginTooltip();
     ImGui::TextUnformatted("File not found in GGPK");
-    ImGui::Text("(schema expects: %s)", schemaHint ? schemaHint : "file reference");
+    ImGui::Text("(schema expects: %s)", (col.refFile.empty() ? col.refFiles.front() : col.refFile).c_str());
     ImGui::Separator();
-    ImGui::TextDisabled("Query:      %s", s.c_str());
-    ImGui::TextDisabled("Lowercased: %s", lowered.c_str());
-    ImGui::TextDisabled("Indexed paths: %zu", totalPaths);
-    if (!similar.empty()) {
-        ImGui::TextDisabled("Similar keys (prefix '%s'):", prefix.c_str());
-        for (const auto& k : similar) ImGui::TextDisabled("  %s", k.c_str());
-    } else if (totalPaths > 0) {
-        ImGui::TextDisabled("No keys with prefix '%s'.", prefix.c_str());
-    } else {
-        ImGui::TextDisabled("GGPK index is empty.");
+    ImGui::TextDisabled("Path: %s", s.c_str());
+    if (s == m_missingRefQuery) {
+        if (m_missingRefSimilar.empty()) {
+            ImGui::TextDisabled("No file starts with '%s'.", prefix.c_str());
+        } else {
+            ImGui::TextDisabled("Files that start with '%s':", prefix.c_str());
+            for (const auto& k : m_missingRefSimilar) ImGui::TextDisabled("  %s", k.c_str());
+        }
     }
     ImGui::EndTooltip();
 }
-
-// ---------------------------------------------------------------------------
-// Phase 4 / T12 — RebindEditorTo: opens the side panel against (row,col),
-// picking a mode from the column schema. Bounds-checked — bails silently on
-// out-of-range indices so the table render loop can fire this safely.
-// ---------------------------------------------------------------------------
 
 void DatViewer::RebindEditorTo(int row, int col)
 {
@@ -1557,97 +1255,54 @@ void DatViewer::RebindEditorTo(int row, int col)
 void DatViewer::RenderCellContextMenu(int row, int col, const CellValue& val,
                                        const ColumnDef& colDef)
 {
-    // Unique popup ID per cell so right-click binds to the correct cell.
     char popupId[64];
     snprintf(popupId, sizeof(popupId), "##cellctx_%d_%d", row, col);
 
     if (!ImGui::BeginPopupContextItem(popupId)) return;
 
-    // Edit — primitives use the inline editor; complex types (array/foreign/
-    // file-ref) route to the right-side CellEditorPanel (Phase 4 / T12).
-    const bool isFileRefString =
-        (colDef.type == ColumnType::String &&
-         (!colDef.refFile.empty() || !colDef.refFiles.empty()));
-    const bool isPrimitive =
-        !std::holds_alternative<CellArray>(val) &&
-        colDef.type != ColumnType::ForeignRow &&
-        colDef.type != ColumnType::Row &&
-        !isFileRefString;
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconEdit, "Edit").c_str())) {
-        if (isPrimitive) {
-            std::string cellStr = CellToString(val, &colDef);
-            m_editState.Begin(row, col, cellStr);
-        } else {
-            if (!m_editor.IsOpen() || m_editor.PromptDirtyConfirm(row, col)) {
-                RebindEditorTo(row, col);
-            }
-        }
+        BeginEdit(row, col, val, colDef);
     }
 
-    // Copy value
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconCopy, "Copy value").c_str())) {
         CopyCellToClipboard(val, colDef);
     }
 
-    // Paste value — only if clipboard starts with "dat:".
     const char* cb = ImGui::GetClipboardText();
     const bool pastable = cb && std::string(cb).rfind("dat:", 0) == 0;
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconPaste, "Paste value").c_str(),
                         nullptr, false, pastable)) {
-        if (!PasteCellFromClipboard(row, col, colDef)) {
-            OutputDebugStringA("[GGPKExp/DatViewer] Paste rejected: type mismatch\n");
-        }
+        const std::string why = PasteCellFromClipboard(row, col, colDef);
+        SetStatus(why.empty() ? why : "Not pasted: " + why + ".", true);
     }
 
-    // Clear — all supported scalar/string/array column types are nullable for our purposes.
-    const bool nullable =
-        colDef.isArray ||
-        colDef.type == ColumnType::String ||
-        colDef.type == ColumnType::Row ||
-        colDef.type == ColumnType::ForeignRow ||
-        colDef.type == ColumnType::Bool ||
-        colDef.type == ColumnType::U8 ||
-        colDef.type == ColumnType::I16 || colDef.type == ColumnType::U16 ||
-        colDef.type == ColumnType::I32 || colDef.type == ColumnType::U32 ||
-        colDef.type == ColumnType::F32 || colDef.type == ColumnType::EnumRow;
+    // Everything but a single value of an unknown type.
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconClear, "Clear").c_str(),
-                        nullptr, false, nullable)) {
+                        nullptr, false, colDef.isArray || colDef.type != ColumnType::Array)) {
         ClearCell(row, col, colDef);
     }
 
     ImGui::Separator();
 
-    // Navigate to — valid ForeignRow (non-negative id + non-empty refTable)
-    // or String cell resolving to a real GGPK entry.
-    bool canNav = false;
-    if (colDef.type == ColumnType::ForeignRow && std::holds_alternative<int64_t>(val)) {
-        int64_t r = std::get<int64_t>(val);
-        canNav = (r >= 0 && !colDef.refTable.empty());
-    } else if (std::holds_alternative<std::string>(val)) {
-        const auto& sref = std::get<std::string>(val);
-        // Same fix as the cell-render existence checks — go through
-        // GGPKManager so bundle-contained paths are recognised as navigable.
-        canNav = !sref.empty() && m_ggpkManager &&
-                 m_ggpkManager->FindNodeByPath(sref) != nullptr;
-    }
+    // A row reference with a known table, or a text that names a file.
+    const auto* rowRef = std::get_if<int64_t>(&val);
+    const auto* text = std::get_if<std::string>(&val);
+    std::string target;
+    const bool canNav = (colDef.type == ColumnType::ForeignRow && rowRef && *rowRef >= 0 && !colDef.refTable.empty())
+                     || (text && ResolveFileRef(*text, colDef, target));
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconNavigate, "Navigate to...").c_str(),
                         nullptr, false, canNav)) {
-        if (colDef.type == ColumnType::ForeignRow && std::holds_alternative<int64_t>(val)) {
-            pendingNavPath = colDef.refTable + ".datc64";
-            pendingNavRow  = static_cast<int>(std::get<int64_t>(val));
-        } else if (std::holds_alternative<std::string>(val)) {
-            pendingNavPath = std::get<std::string>(val);
+        if (rowRef) {
+            FollowRow(colDef.refTable, *rowRef);
+        } else {
+            pendingNavPath = target;
             pendingNavRow  = -1;
         }
     }
 
     ImGui::Separator();
 
-    // Revert — only when the cell is in m_modifiedCells.
-    const uint64_t key =
-        (static_cast<uint64_t>(static_cast<uint32_t>(row)) << 32)
-        | static_cast<uint32_t>(col);
-    const bool modified = m_modifiedCells.count(key) > 0;
+    const bool modified = m_modifiedCells.count(CellKey(row, col)) > 0;
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconRevert, "Revert cell").c_str(),
                         nullptr, false, modified)) {
         RevertCell(row, col);
@@ -1655,12 +1310,10 @@ void DatViewer::RenderCellContextMenu(int row, int col, const CellValue& val,
 
     ImGui::Separator();
 
-    // Copy row as JSON (T9) — always available when a row exists.
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconRowJson, "Copy row as JSON").c_str())) {
         CopyRowAsJson(row);
     }
 
-    // Find all references (T10).
     if (ImGui::MenuItem(IconLabel(m_fa6Available, kIconFindRef, "Find all references to this row").c_str())) {
         OpenFindReferencesModal(row);
     }
@@ -1668,11 +1321,7 @@ void DatViewer::RenderCellContextMenu(int row, int col, const CellValue& val,
     ImGui::EndPopup();
 }
 
-// ---------------------------------------------------------------------------
-// Task 9: CopyRowAsJson — serialize one row to clipboard using the same
-// schema/layout as ExportJSON (extracted CellValueToJson helper).
-// ---------------------------------------------------------------------------
-
+// The row as Export JSON (DatExport.cpp) writes it: keep the two alike.
 void DatViewer::CopyRowAsJson(int row)
 {
     if (!m_table) return;
@@ -1682,98 +1331,63 @@ void DatViewer::CopyRowAsJson(int row)
     obj["_rid"] = row;
 
     const auto& r = m_rows[static_cast<size_t>(row)];
+    const std::vector<uint32_t> offsets = ColumnOffsets(m_table->columns);
     for (size_t c = 0; c < m_table->columns.size(); ++c) {
         const auto& cd = m_table->columns[c];
-        std::string name = cd.name.empty() ? ("Col" + std::to_string(c)) : cd.name;
-        const bool isHash = IsHashColumn(name);
+        const std::string name = ColumnLabel(cd);
+        const bool isHash = cd.isHash;
 
         if (c >= r.size()) { obj[name] = nullptr; continue; }
         const auto& v = r[c];
 
-        // Interval columns: write Name + Name_range (second half from raw bytes).
+        // DecodeCell gives only the first half of an interval; the second comes from the raw bytes.
         if (cd.isInterval && !cd.isArray) {
-            obj[name] = CellValueToJson(v, isHash);
-
-            uint32_t colOff = 0;
-            for (size_t k = 0; k < c; ++k)
-                colOff += static_cast<uint32_t>(GetColumnByteSize(m_table->columns[k]));
-            const int baseSize = GetTypeSize(cd.type);
-            const size_t rowStart = m_dat.fixedOffset +
-                                     static_cast<size_t>(row) * m_dat.rowLength;
-            const size_t secondAbsOff = rowStart + colOff + static_cast<size_t>(baseSize);
-            CellValue second = std::monostate{};
-            if (secondAbsOff + static_cast<size_t>(baseSize) <= m_dat.rawData.size()) {
-                const uint8_t* p = m_dat.rawData.data() + secondAbsOff;
-                switch (cd.type) {
-                case ColumnType::U8: { second = static_cast<uint32_t>(*p); break; }
-                case ColumnType::I16: { int16_t vv; std::memcpy(&vv, p, 2); second = vv; break; }
-                case ColumnType::U16: { uint16_t vv; std::memcpy(&vv, p, 2); second = vv; break; }
-                case ColumnType::I32: case ColumnType::EnumRow:
-                    { int32_t vv; std::memcpy(&vv, p, 4); second = vv; break; }
-                case ColumnType::U32: { uint32_t vv; std::memcpy(&vv, p, 4); second = vv; break; }
-                case ColumnType::F32: { float vv; std::memcpy(&vv, p, 4); second = vv; break; }
-                default: break;
-                }
-            }
-            obj[name + "_range"] = CellValueToJson(second, isHash);
+            obj[name] = DatExport::CellValueToJson(v, isHash);
+            obj[name + "_range"] = DatExport::CellValueToJson(
+                DecodeIntervalSecond(m_dat, static_cast<uint32_t>(row), offsets[c], cd), isHash);
             continue;
         }
 
         if (std::holds_alternative<CellArray>(v)) {
             nlohmann::ordered_json jArr = nlohmann::ordered_json::array();
             for (const auto& item : std::get<CellArray>(v).items)
-                jArr.push_back(CellValueToJson(item, isHash));
+                jArr.push_back(DatExport::CellValueToJson(item, isHash));
             obj[name] = jArr;
         } else {
-            obj[name] = CellValueToJson(v, isHash);
+            obj[name] = DatExport::CellValueToJson(v, isHash);
         }
     }
 
-    const std::string text = obj.dump(2);
+    // A text that is no valid UTF-8 (an import from an older version) must not throw here.
+    const std::string text = obj.dump(2, ' ', false, nlohmann::ordered_json::error_handler_t::replace);
     ImGui::SetClipboardText(text.c_str());
 }
 
-// ---------------------------------------------------------------------------
-// Task 10: Find-all-references modal — async scan over every .datc64 in the
-// tree, reports progress, and allows cancellation. Clicking a result sets
-// pendingNavPath + pendingNavRow so ContentPanel can switch tabs.
-// ---------------------------------------------------------------------------
-
 void DatViewer::OpenFindReferencesModal(int row)
 {
-    if (!m_schema || !m_tree || !m_ggpkManager || row < 0 || m_tableName.empty())
+    if (!m_schema || !m_ggpkManager || row < 0 || m_tableName.empty())
         return;
 
-    // If a previous scan is still running, cancel it and wait before reusing state.
-    if (m_findRefsFuture.valid()) {
-        m_findRefsCancel.store(true);
-        m_findRefsFuture.wait();
-    }
+    // The table stays clickable beside the window, so a scan may still run. It fills m_findRefsResults
+    // and ends with the file it is reading: the next one starts after that, nothing waits for it here.
+    m_findRefsModalOpen = true;
+    m_findRefsNextRow = row;
+    if (IsReferenceScanRunning()) m_findRefsCancel.store(true);
+}
 
-    // Derive target table name from current DAT file (strip .datc64 suffix).
-    std::string target = m_tableName;
-    constexpr const char* kSfx = ".datc64";
-    if (target.size() > 7 && target.compare(target.size() - 7, 7, kSfx) == 0)
-        target.erase(target.size() - 7);
-
+void DatViewer::StartReferenceScan(int row)
+{
     m_findRefsTargetRow = row;
-    m_findRefsTargetTable = target;
+    m_findRefsTargetTable = m_tableName;
     m_findRefsResults.clear();
     m_findRefsCancel = false;
     m_findRefsCurrent = 0;
     m_findRefsTotal = 0;
-    m_findRefsModalOpen = true;
-    m_findRefsOpenPopupRequested = true;
 
-    GGPKExp::VirtualTree* tree = m_tree;
-    GGPKExp::GGPKManager* mgr = m_ggpkManager;
-    GGPKExp::DatSchema* schema = m_schema;
-    std::string tt = target;
-    uint32_t tr = static_cast<uint32_t>(row);
-
-    m_findRefsFuture = std::async(std::launch::async, [this, tree, mgr, schema, tt, tr]() {
-        auto res = GGPKExp::FindReferencesToRow(
-            tree, mgr, schema, tt, tr,
+    m_findRefsFuture = std::async(std::launch::async,
+        [this, mgr = m_ggpkManager, schema = m_schema, table = m_tableName, target = static_cast<uint32_t>(row)]() {
+        auto res = FindReferencesToRow(
+            mgr, schema, table, target,
             [this](size_t cur, size_t total) {
                 m_findRefsCurrent.store(cur);
                 m_findRefsTotal.store(total);
@@ -1787,15 +1401,11 @@ void DatViewer::RenderFindReferencesModal()
 {
     if (!m_findRefsModalOpen)
         return;
-
-    if (m_findRefsOpenPopupRequested) {
-        ImGui::OpenPopup("Find references");
-        m_findRefsOpenPopupRequested = false;
-    }
-    ImGui::SetNextWindowSize(ImVec2(700, 500), ImGuiCond_Appearing);
+    if (m_findRefsNextRow >= 0 && !IsReferenceScanRunning())
+        StartReferenceScan(std::exchange(m_findRefsNextRow, -1));
 
     bool stayOpen = true;
-    if (ImGui::BeginPopupModal("Find references", &stayOpen)) {
+    if (BeginDialogWindow("Find references", &stayOpen, 44.0f, 31.0f)) {
         const bool done = m_findRefsFuture.valid() &&
                           m_findRefsFuture.wait_for(std::chrono::seconds(0))
                               == std::future_status::ready;
@@ -1812,35 +1422,32 @@ void DatViewer::RenderFindReferencesModal()
                 : 0.0f;
             ImGui::ProgressBar(frac, ImVec2(-1, 0));
             ImGui::Text("Scanning %zu / %zu files...", cur, total);
-            if (ImGui::Button("Cancel")) {
-                m_findRefsCancel.store(true);
-            }
+            if (ImGui::Button("Cancel")) CancelReferenceScan();
         } else {
             ImGui::Text("Found %zu references", m_findRefsResults.size());
             ImGui::BeginChild("##refs", ImVec2(0, -40), true);
-            for (size_t i = 0; i < m_findRefsResults.size(); ++i) {
-                const auto& r = m_findRefsResults[i];
-                char line[512];
-                snprintf(line, sizeof(line),
-                         "%s.datc64  |  %s  |  row %u  |  %s",
-                         r.table.c_str(), r.column.c_str(),
-                         r.row, r.preview.c_str());
-                ImGui::PushID(static_cast<int>(i));
-                if (ImGui::Selectable(line)) {
-                    pendingNavPath = r.table + ".datc64";
-                    pendingNavRow = static_cast<int>(r.row);
-                    m_findRefsModalOpen = false;
-                    ImGui::CloseCurrentPopup();
+            ImGuiListClipper clipper;
+            clipper.Begin(static_cast<int>(m_findRefsResults.size()));
+            while (clipper.Step()) {
+                for (int i = clipper.DisplayStart; i < clipper.DisplayEnd; ++i) {
+                    const auto& r = m_findRefsResults[static_cast<size_t>(i)];
+                    char line[512];
+                    snprintf(line, sizeof(line),
+                             "%s.datc64  |  %s  |  row %u  |  %s",
+                             r.table.c_str(), r.column.c_str(),
+                             r.row, r.preview.c_str());
+                    ImGui::PushID(i);
+                    if (ImGui::Selectable(line)) {
+                        FollowRow(r.table, r.row, r.path);
+                        m_findRefsModalOpen = false;
+                    }
+                    ImGui::PopID();
                 }
-                ImGui::PopID();
             }
             ImGui::EndChild();
 
             const std::string lblCloseRef = IconLabel(m_fa6Available, kIconClose, "Close");
-            if (ImGui::Button(lblCloseRef.c_str())) {
-                m_findRefsModalOpen = false;
-                ImGui::CloseCurrentPopup();
-            }
+            if (ImGui::Button(lblCloseRef.c_str())) m_findRefsModalOpen = false;
             ImGui::SameLine();
             const std::string lblCopyAll = IconLabel(m_fa6Available, kIconCopy, "Copy all");
             if (ImGui::Button(lblCopyAll.c_str()) && !m_findRefsResults.empty()) {
@@ -1854,32 +1461,55 @@ void DatViewer::RenderFindReferencesModal()
             }
         }
 
-        ImGui::EndPopup();
+        EndDialogWindow();
     }
 
-    // User dismissed via X button or click-outside: cancel any ongoing scan.
     if (!stayOpen) {
         m_findRefsModalOpen = false;
-        m_findRefsCancel.store(true);
+        CancelReferenceScan();
     }
 }
 
-// ---------------------------------------------------------------------------
-// T21 — Import preview modal + Apply implementation
-// ---------------------------------------------------------------------------
+// Reads the chosen file off the drawing thread (a large table takes up to a second);
+// PollImport opens the preview.
+void DatViewer::StartImport(const std::filesystem::path& path, const char* format) {
+    m_pendingImportFormat = format;
+    auto read = [path, table = m_table, isCsv = m_pendingImportFormat == "csv"]() {
+        return isCsv ? DatImporter::ImportCSV(path, *table) : DatImporter::ImportJSON(path, *table);
+    };
+    if (m_taskRunner) {
+        m_importFuture = m_taskRunner->Submit<ImportResult>(
+            [read](const std::atomic<bool>& /*stop*/) { return Result<ImportResult>::Ok(read()); });
+    } else {
+        OfferImport(read());
+    }
+}
+
+void DatViewer::PollImport() {
+    if (!m_importFuture.valid() ||
+        m_importFuture.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    Result<ImportResult> read = m_importFuture.get();
+    if (!read) read.value.errors.push_back(read.error);
+    OfferImport(std::move(read.value));
+}
+
+// Opens the preview of what was read.
+void DatViewer::OfferImport(ImportResult result) {
+    if (!m_layoutError.empty()) {
+        result.errors.push_back(m_layoutError);
+        result.valid = false;
+    }
+    m_pendingImport = std::move(result);
+    m_importConfirmOpen = true;
+    m_importShowLog = false;
+    SetStatus({}, false);
+}
 
 void DatViewer::RenderImportModal() {
     if (!m_importConfirmOpen) return;
 
-    if (m_importConfirmOpenRequested) {
-        ImGui::OpenPopup("Import preview");
-        m_importConfirmOpenRequested = false;
-    }
-    ImGui::SetNextWindowSize(ImVec2(600, 450), ImGuiCond_Appearing);
-
     bool stayOpen = true;
-    if (ImGui::BeginPopupModal("Import preview", &stayOpen)) {
-        // Title line
+    if (BeginDialogWindow("Import preview", &stayOpen, 38.0f, 28.0f)) {
         ImGui::Text("Format: %s  |  File analyzed", m_pendingImportFormat.c_str());
         ImGui::Separator();
 
@@ -1896,7 +1526,6 @@ void DatViewer::RenderImportModal() {
             if (ImGui::Button("OK")) {
                 m_pendingImport = {};
                 m_importConfirmOpen = false;
-                ImGui::CloseCurrentPopup();
             }
         } else {
             int currentRows = static_cast<int>(m_rows.size());
@@ -1905,7 +1534,11 @@ void DatViewer::RenderImportModal() {
 
             ImGui::Text("Current: %d rows", currentRows);
             ImGui::Text("Importing: %d rows (%+d)", newRows, delta);
-            ImGui::Text("Warnings: %zu", m_pendingImport.warnings.size());
+            ImGui::Text("Warnings: %zu", m_pendingImport.warningCount);
+            if (m_pendingImport.warningCount > m_pendingImport.warnings.size()) {
+                ImGui::SameLine();
+                ImGui::TextDisabled("(the log holds the first %zu)", m_pendingImport.warnings.size());
+            }
 
             if (!m_modifiedCells.empty()) {
                 ImGui::TextColored(ImVec4(1, 0.8f, 0.3f, 1),
@@ -1915,10 +1548,8 @@ void DatViewer::RenderImportModal() {
 
             ImGui::Separator();
 
-            // Log toggle
             if (!m_pendingImport.warnings.empty()) {
                 if (ImGui::Checkbox("Show warning log", &m_importShowLog)) {
-                    // just toggle
                 }
                 if (m_importShowLog) {
                     ImGui::BeginChild("##warns", ImVec2(0, -40), true);
@@ -1928,29 +1559,25 @@ void DatViewer::RenderImportModal() {
                     ImGui::EndChild();
                 }
             } else {
-                // Fill space with nothing so Apply/Cancel stay at bottom.
                 ImGui::Dummy(ImVec2(0, 0));
-                // Reserve minimal height so buttons align consistently:
+                // Keeps the buttons at the bottom, as the log does.
                 ImGui::BeginChild("##spacer", ImVec2(0, -40), false);
                 ImGui::TextDisabled("(no warnings)");
                 ImGui::EndChild();
             }
 
             const std::string lblImpApply = IconLabel(m_fa6Available, kIconOk, "Apply");
-            if (ImGui::Button(lblImpApply.c_str())) {
-                ApplyPendingImport();
+            if (ImGui::Button(lblImpApply.c_str()) && ApplyPendingImport()) {
                 m_importConfirmOpen = false;
-                ImGui::CloseCurrentPopup();
             }
             ImGui::SameLine();
             if (ImGui::Button("Cancel")) {
                 m_pendingImport = {};
                 m_importConfirmOpen = false;
-                ImGui::CloseCurrentPopup();
             }
         }
 
-        ImGui::EndPopup();
+        EndDialogWindow();
     }
 
     if (!stayOpen) {
@@ -1959,62 +1586,36 @@ void DatViewer::RenderImportModal() {
     }
 }
 
-void DatViewer::ApplyPendingImport() {
-    if (!m_pendingImport.valid || !m_table) return;
+// The imported rows become the open table: its bytes and the rows shown are those Save writes.
+// False: the import was refused; the preview shows why.
+bool DatViewer::ApplyPendingImport() {
+    if (!m_pendingImport.valid || !m_table) return true;
 
-    // Replace rows + pull interval-seconds side-map out of the pending result
-    // BEFORE we move rows (rows and intervalSeconds are independent fields but
-    // we want everything off `m_pendingImport` in one pass).
-    IntervalSecondMap intervalSeconds = std::move(m_pendingImport.intervalSeconds);
-    m_rows = std::move(m_pendingImport.rows);
+    Result<std::vector<uint8_t>> built = BuildImportedFile(m_dat, *m_table, m_pendingImport);
+    DatFile imported = Parse(std::move(built.value));
+    if (!built || !imported.valid) {
+        m_pendingImport.errors.push_back(built ? imported.error : built.error);
+        m_pendingImport.valid = false;
+        return false;
+    }
+    m_dat = std::move(imported);
+    m_rows = DatExport::DecodeRows(m_dat, *m_table);
 
-    // Rebuild m_dat from scratch (row count may have changed)
-    auto newBytes = Serialize(m_rows, m_table->columns);
-    // Patch interval secondaries back in: Serialize zero-fills them.
-    if (!newBytes.empty() && !intervalSeconds.empty()) {
-        PatchIntervalSecondHalves(newBytes,
-                                  static_cast<uint32_t>(m_rows.size()),
-                                  m_table->columns,
-                                  intervalSeconds);
-    }
-    if (newBytes.empty()) {
-        // Serialize failed — guard (shouldn't happen if rows are well-formed)
-        // Roll back: reparse original bytes
-        m_importLog.clear();
-        m_importLog.push_back("ERROR: Serialize returned empty; import aborted");
-        m_importMode = false;
-        // Best-effort rollback: reparse old DAT if we have raw bytes; otherwise leave viewer inconsistent
-        if (!m_dat.rawData.empty()) {
-            m_dat = Parse(m_dat.rawData);
-            // Re-decode rows (caller should probably call DecodeAllRows — here we just mark state)
-        }
-        m_pendingImport = {};
-        return;
-    }
-    m_dat = Parse(newBytes);
-    if (!m_dat.valid) {
-        m_importLog.clear();
-        m_importLog.push_back("ERROR: Parse(Serialize()) failed - import produced invalid DAT");
-        m_importMode = false;
-        m_pendingImport = {};
-        return;
-    }
-
-    // Success — set import mode, clear edits/state
     m_importMode = true;
-    m_importLog = std::move(m_pendingImport.warnings);
+    m_editState.Cancel();
     m_modifiedCells.clear();
     m_sortedIndices.clear();
     m_expandedArrays.clear();
     m_selectedCell = {};
     m_editor.Close();
+    m_pendingScrollRow = -1;
     m_highlightRow = -1;
     m_highlightTimer = 0.0f;
 
     m_pendingImport = {};
 
-    // DatViewer uses m_sortColumn for sorting; RebuildSortOrder will regenerate on next render.
     RebuildSortOrder();
+    return true;
 }
 
 } // namespace GGPKExp

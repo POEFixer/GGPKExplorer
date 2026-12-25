@@ -9,56 +9,48 @@
 
 namespace GGPKExp { namespace Animation {
 
-// Decompresses the Oodle-packed keyframe tail blob once per skeleton, then
-// parses individual animations into typed AnimationClip on demand.
+// Turns the packed keyframes of an .ast into AnimationClips: the blob is unpacked once per skeleton
+// (50 to 150 ms for a monster rig), a clip is decoded when it is asked for. Format: BONES.md 5.3.
 //
-// Thread-safety: single-threaded; call from the ImGui main thread only.
-//
-// Lazy decode pattern: DecodeBlobIfNeeded() is cheap to call repeatedly;
-// the first call incurs ~50-150 ms Oodle cost (monster rig), subsequent
-// calls are no-ops.
-//
-// Wire-format reference: BONES.md §5.3 (per-bone header + A..F arrays),
-// §5.3.5.1 (Oodle decompression model).
+// Drawing thread only: the Oodle settings are per thread, the state is not locked.
 class KeyframeDecoder {
 public:
-    // One-time decompression of skel.animationTail.compressedChunk into
-    // m_blob. Idempotent. Returns false + populates *warning on failure
-    // (e.g. Oodle not loaded, decompress size mismatch).
+    // Unpacks the blob on the first call; later calls return its outcome (a failure is not tried
+    // again, nor named again in *warning), as when Oodle is not loaded.
     //
-    // For version <= 7 files, reads from skel.rawInlineKeyframeBytes instead
-    // of Oodle-decompressing (keyframes are uncompressed inline).
+    // Versions 5 to 7 keep their keyframes unpacked in rawInlineKeyframeBytes: nothing to do.
+    // Before version 5 the rotation keys are encoded: refused (no shipped file is that old).
     bool DecodeBlobIfNeeded(const Parsers::AstSkeleton& skel,
                             std::string* warning = nullptr);
 
-    // Parse one animation's keyframes from the decompressed blob (or inline
-    // bytes for v<=7) into the output clip. Populates clip.tracks with
-    // animBoneCount entries.
+    // Decodes one clip; DecodeBlobIfNeeded must have succeeded. clip.tracks gets one entry per
+    // bone record. Behind those a clip can carry tracks of the file's aux records (lights and the
+    // like, header byte 7 counts them): they number the aux records, not the bones, and are
+    // stepped over.
     //
-    // Verifies cursor-consumption invariant: exactly anim.dataSize bytes
-    // consumed (game-enforced; mismatch -> warning, partial clip kept).
-    //
-    // Returns true on successful parse (possibly with non-fatal warnings
-    // in clip.warnings); false on fatal error (returns partial clip + sets *warning).
+    // The records must use exactly anim.dataSize bytes, as in the game. Damage ends the clip with
+    // a line in clip.warnings and what was read stays; false with *warning is for a clip that
+    // cannot be read at all.
     bool ParseAnimation(const Parsers::AstSkeleton& skel,
                         std::size_t animIndex,
                         AnimationClip& out,
                         std::string* warning = nullptr);
 
 private:
-    std::vector<uint8_t> m_blob;                // decompressed keyframe bytes
+    std::vector<uint8_t> m_blob;
     bool m_blobReady = false;
-    bool m_oodleAttempted = false;              // prevents repeated failure loops
+    bool m_oodleAttempted = false;              // a failure is final
 
-    // Parses one BoneTrack from the cursor. Reads 29/33-byte per-bone header
-    // + 6 arrays A..F. Advances cursor by the total per-bone stride.
-    // Returns true on success; false + populates *warn on malformed input.
-    bool ParseBoneTrack(const uint8_t* base,
-                        std::size_t& cursor,
-                        std::size_t limit,
-                        uint8_t version,
-                        BoneTrack& out,
-                        std::string* warn);
+    // Reads one record at the cursor and moves it behind: the header and the arrays A to F.
+    // `isBone` is false for a track of an aux record: `out` is left alone.
+    static bool ParseTrack(const uint8_t* base,
+                           std::size_t& cursor,
+                           std::size_t limit,
+                           uint8_t version,
+                           float fps,
+                           BoneTrack& out,
+                           bool& isBone,
+                           std::string* warn);
 };
 
 }} // namespace GGPKExp::Animation

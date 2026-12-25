@@ -1,179 +1,185 @@
 #include "QuickJumpDialog.h"
+#include "QuickMatch.h"
 #include "UiText.h"
-#include <algorithm>
-#include <cctype>
+#include <utility>
 
 namespace GGPKExp {
 
+static constexpr const char* kPopup = "##QuickJump";
+
 void QuickJumpDialog::Open() {
-    m_showQuickJump = true;
-    m_quickJumpBuf[0] = '\0';
-    m_quickJumpResults.clear();
-    m_quickJumpSelected = 0;
-    m_quickJumpNeedsFocus = true;
+    m_openRequested = true;
+    m_text[0] = '\0';
+    m_results.clear();
+    m_selected = 0;
+    m_searchAt = 0.0;
+    m_openFirst = false;
+    m_needsFocus = true;
+    Search({});
 }
 
-void QuickJumpDialog::UpdateResults(const char* query) {
-    m_quickJumpResults.clear();
+void QuickJumpDialog::Hide() {
+    m_openRequested = false;
+    m_shown = false;
+    Search({});
+}
 
-    if (!query || query[0] == '\0') return;
-    if (!m_tree) return;
+void QuickJumpDialog::Stop() {
+    Hide();
+    if (!m_worker.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_quit = true;
+    }
+    m_wake.notify_one();
+    m_worker.join();
+    m_quit = false;
+}
 
-    // Convert query to lowercase for case-insensitive matching
-    std::string queryLower;
-    for (const char* p = query; *p; ++p)
-        queryLower += static_cast<char>(std::tolower(static_cast<unsigned char>(*p)));
-
-    const auto& flatList = m_tree->GetFlatList();
-
-    for (const auto& entry : flatList) {
-        if (entry.isDirectory) continue;
-
-        // Convert path to lowercase
-        std::string pathLower;
-        pathLower.reserve(entry.fullPath.size());
-        for (char c : entry.fullPath)
-            pathLower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-
-        // Fuzzy match: try to find each query character in order in the path
-        int score = 0;
-        size_t pathIdx = 0;
-        int consecutiveBonus = 0;
-        bool matched = true;
-
-        for (size_t qi = 0; qi < queryLower.size(); ++qi) {
-            bool found = false;
-            while (pathIdx < pathLower.size()) {
-                if (pathLower[pathIdx] == queryLower[qi]) {
-                    score += 1;
-                    // Bonus for consecutive matches
-                    if (consecutiveBonus > 0)
-                        score += consecutiveBonus;
-                    consecutiveBonus++;
-                    // Bonus for matching at start of segment (after '/')
-                    if (pathIdx == 0 || pathLower[pathIdx - 1] == '/')
-                        score += 3;
-                    ++pathIdx;
-                    found = true;
-                    break;
-                }
-                consecutiveBonus = 0;
-                ++pathIdx;
-            }
-            if (!found) {
-                matched = false;
-                break;
-            }
-        }
-
-        if (matched && score > 0) {
-            // Bonus for shorter paths (more specific matches rank higher)
-            int lengthPenalty = static_cast<int>(entry.fullPath.size()) / 10;
-            score = score * 10 - lengthPenalty;
-
-            m_quickJumpResults.push_back({ entry.fullPath, entry.name, score });
+void QuickJumpDialog::Search(const std::string& query) {
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_query = AsciiLowered(query);
+        m_answer.clear();
+        m_answerReady = false;
+        ++m_wanted;
+    }
+    m_searching = m_tree && !query.empty();
+    if (!m_searching) return;
+    if (!m_worker.joinable()) {
+        try {
+            m_worker = std::thread(&QuickJumpDialog::Worker, this);
+        } catch (...) {
+            m_searching = false;
+            return;
         }
     }
+    m_wake.notify_one();
+}
 
-    // Sort by score descending
-    std::sort(m_quickJumpResults.begin(), m_quickJumpResults.end(),
-        [](const QuickJumpResult& a, const QuickJumpResult& b) {
-            return a.score > b.score;
-        });
+void QuickJumpDialog::Worker() {
+    std::unique_lock<std::mutex> lock(m_mutex);
+    while (true) {
+        m_wake.wait(lock, [this] { return m_quit || (m_answered != m_wanted && !m_query.empty()); });
+        if (m_quit) return;
+        const uint32_t mine = m_wanted;
+        const std::string query = m_query;
+        m_answered = mine;
+        m_walking = true;
+        lock.unlock();
 
-    // Keep top 20
-    if (m_quickJumpResults.size() > 20)
-        m_quickJumpResults.resize(20);
+        std::vector<std::string> found;
+        try {
+            BestMatches<std::string> best(kResults);
+            m_tree->ForEachFileUnder("", [&](const std::string& path, const std::string&, int64_t, void*) {
+                if (m_wanted.load(std::memory_order_relaxed) != mine) return false;
+                const int score = QuickMatchScore(path, query);
+                if (best.Wants(score)) best.Add(score, path);
+                return true;
+            });
+            found = best.Take();
+        } catch (...) {
+            found.clear();
+        }
+
+        lock.lock();
+        m_walking = false;
+        if (m_wanted == mine) {
+            m_answer = std::move(found);
+            m_answerReady = true;
+        }
+    }
+}
+
+bool QuickJumpDialog::TakeResults() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (!m_answerReady) return false;
+    m_results = std::move(m_answer);
+    m_answer.clear();
+    m_answerReady = false;
+    return true;
 }
 
 void QuickJumpDialog::Render() {
-    if (!m_showQuickJump) return;
-
-    const char* title = I18n::TrId("quick_jump_title");
-    ImGui::OpenPopup(title);
-    ImGui::SetNextWindowSize(ImVec2(500, 400), ImGuiCond_Appearing);
-
-    if (ImGui::BeginPopupModal(title, &m_showQuickJump, ImGuiWindowFlags_NoResize)) {
-        // Auto-focus input on first frame
-        if (m_quickJumpNeedsFocus) {
-            ImGui::SetKeyboardFocusHere();
-            m_quickJumpNeedsFocus = false;
-        }
-
-        bool textChanged = ImGui::InputTextWithHint("##QJInput", I18n::Tr("quick_jump_hint"),
-                                                     m_quickJumpBuf, sizeof(m_quickJumpBuf));
-
-        if (textChanged) {
-            UpdateResults(m_quickJumpBuf);
-            m_quickJumpSelected = 0;
-        }
-
-        // Handle keyboard navigation in the results
-        if (ImGui::IsKeyPressed(ImGuiKey_DownArrow)) {
-            m_quickJumpSelected++;
-            if (m_quickJumpSelected >= static_cast<int>(m_quickJumpResults.size()))
-                m_quickJumpSelected = static_cast<int>(m_quickJumpResults.size()) - 1;
-            if (m_quickJumpSelected < 0) m_quickJumpSelected = 0;
-        }
-        if (ImGui::IsKeyPressed(ImGuiKey_UpArrow)) {
-            m_quickJumpSelected--;
-            if (m_quickJumpSelected < 0) m_quickJumpSelected = 0;
-        }
-
-        // Enter: navigate to selected item
-        bool enterPressed = ImGui::IsKeyPressed(ImGuiKey_Enter) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter);
-        if (enterPressed && !m_quickJumpResults.empty() &&
-            m_quickJumpSelected >= 0 && m_quickJumpSelected < static_cast<int>(m_quickJumpResults.size()))
-        {
-            if (m_onNavigate) {
-                m_onNavigate(m_quickJumpResults[static_cast<size_t>(m_quickJumpSelected)].path);
-            }
-            m_showQuickJump = false;
-            ImGui::CloseCurrentPopup();
-        }
-
-        // Escape handled by ImGui modal close (m_showQuickJump = false)
-
-        ImGui::Separator();
-
-        // Results list
-        ImGui::BeginChild("##QJResults", ImVec2(0, 0), ImGuiChildFlags_None);
-        for (int i = 0; i < static_cast<int>(m_quickJumpResults.size()); ++i) {
-            const auto& r = m_quickJumpResults[static_cast<size_t>(i)];
-            bool isSelected = (i == m_quickJumpSelected);
-
-            ImGui::PushID(i);
-            if (ImGui::Selectable("##QJSel", isSelected, ImGuiSelectableFlags_None, ImVec2(0, 0))) {
-                if (m_onNavigate) {
-                    m_onNavigate(r.path);
-                }
-                m_showQuickJump = false;
-                ImGui::CloseCurrentPopup();
-                ImGui::PopID();
-                break;
-            }
-            // Draw text on top of Selectable
-            ImGui::SameLine(0, 0);
-            ImGui::Text("%s", r.name.c_str());
-            ImGui::SameLine();
-            ImGui::TextDisabled("(%s)", r.path.c_str());
-            ImGui::PopID();
-
-            // Ensure selected item is visible
-            if (isSelected && (ImGui::IsKeyPressed(ImGuiKey_DownArrow) || ImGui::IsKeyPressed(ImGuiKey_UpArrow))) {
-                ImGui::SetScrollHereY(0.5f);
-            }
-        }
-
-        if (m_quickJumpResults.empty() && m_quickJumpBuf[0] != '\0') {
-            ImGui::TextDisabled("%s", I18n::Tr("quick_jump_no_results"));
-        } else if (m_quickJumpBuf[0] == '\0') {
-            ImGui::TextDisabled("%s", I18n::Tr("quick_jump_start_typing"));
-        }
-
-        ImGui::EndChild();
-        ImGui::EndPopup();
+    if (m_openRequested) {
+        m_openRequested = false;
+        m_shown = true;
+        ImGui::OpenPopup(kPopup);
     }
+    if (!m_shown) return;
+
+    const float em = ImGui::GetFontSize();
+    const ImVec2 page = ImGui::GetWindowPos();
+    const ImVec2 pageSize = ImGui::GetWindowSize();
+    ImGui::SetNextWindowPos(ImVec2(page.x + pageSize.x * 0.5f, page.y + pageSize.y * 0.5f), ImGuiCond_Appearing,
+                            ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(em * 34.0f, em * 26.0f), ImGuiCond_Always);
+    if (!ImGui::BeginPopup(kPopup)) {   // closed by a click beside it
+        Hide();
+        return;
+    }
+
+    int chosen = -1;
+    if (TakeResults()) {
+        m_searching = false;
+        m_selected = 0;
+        if (std::exchange(m_openFirst, false) && !m_results.empty()) chosen = 0;
+    }
+
+    ImGui::TextUnformatted(I18n::Tr("quick_jump_title"));
+    if (m_needsFocus) {
+        ImGui::SetKeyboardFocusHere();
+        m_needsFocus = false;
+    }
+    ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputTextWithHint("##QJInput", I18n::Tr("quick_jump_hint"), m_text, sizeof(m_text))) {
+        m_searchAt = ImGui::GetTime() + kTypingPause;
+        m_openFirst = false;
+    }
+    const bool enter = ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+    if (m_searchAt > 0.0 && (enter || ImGui::GetTime() >= m_searchAt)) {
+        m_searchAt = 0.0;
+        if (m_text[0] == '\0') m_results.clear();
+        Search(m_text);
+    }
+
+    const int count = static_cast<int>(m_results.size());
+    const bool down = ImGui::IsKeyPressed(ImGuiKey_DownArrow);
+    const bool up = ImGui::IsKeyPressed(ImGuiKey_UpArrow);
+    if (down && m_selected + 1 < count) ++m_selected;
+    if (up && m_selected > 0) --m_selected;
+    if (enter && m_searching) m_openFirst = true;
+    else if (enter && m_selected < count) chosen = m_selected;
+
+    ImGui::Separator();
+    ImGui::BeginChild("##QJResults", ImVec2(0, 0), ImGuiChildFlags_None);
+    for (int i = 0; i < count; ++i) {
+        const std::string& path = m_results[static_cast<size_t>(i)];
+        const size_t slash = path.rfind('/');
+        ImGui::PushID(i);
+        if (ImGui::Selectable("##QJSel", i == m_selected)) chosen = i;
+        ImGui::SameLine(0, 0);
+        ImGui::TextUnformatted(path.c_str() + (slash == std::string::npos ? 0 : slash + 1));
+        ImGui::SameLine();
+        ImGui::TextDisabled("(%s)", path.c_str());
+        ImGui::PopID();
+        if (i == m_selected && (down || up)) ImGui::SetScrollHereY(0.5f);
+    }
+    if (count == 0) {
+        const bool waiting = m_searching || m_searchAt > 0.0;
+        ImGui::TextDisabled("%s", m_text[0] == '\0' ? I18n::Tr("quick_jump_start_typing")
+                                  : waiting         ? I18n::Tr("search_searching")
+                                                    : I18n::Tr("quick_jump_no_results"));
+    }
+    ImGui::EndChild();
+
+    const std::string target = chosen >= 0 ? m_results[static_cast<size_t>(chosen)] : std::string();
+    if (!target.empty() || ImGui::IsKeyPressed(ImGuiKey_Escape, false)) {
+        ImGui::CloseCurrentPopup();
+        Hide();
+    }
+    ImGui::EndPopup();
+    if (!target.empty() && m_onNavigate) m_onNavigate(target);
 }
 
 } // namespace GGPKExp

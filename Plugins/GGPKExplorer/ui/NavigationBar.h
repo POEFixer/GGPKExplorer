@@ -1,30 +1,29 @@
 #pragma once
-#include <string>
-#include <deque>
+#include "NavHistory.h"
 #include <functional>
-#include <imgui.h>
+#include <string>
 
 namespace GGPKExp {
 
+/// The row with Back, Forward and the breadcrumb of the entry that is shown.
 class NavigationBar {
 public:
-    using NavigateCallback = std::function<void(const std::string& path)>;
+    /// Asked to go somewhere; Arrive follows once it is really shown.
+    using NavigateCallback = std::function<void(const std::string& path, NavHistory::Step step)>;
     void SetOnNavigate(NavigateCallback cb) { m_onNavigate = std::move(cb); }
-    void Navigate(const std::string& path);
+
+    void Arrive(const std::string& path, NavHistory::Step step) { m_history.Arrive(path, step); }
+    void GoBack() { Go(m_history.PeekBack(), NavHistory::Step::Back); }
+    void GoForward() { Go(m_history.PeekForward(), NavHistory::Step::Forward); }
+    void Clear() { m_history.Clear(); }
     void Render();
-    bool CanGoBack() const { return m_historyPos > 0; }
-    bool CanGoForward() const { return m_historyPos + 1 < static_cast<int>(m_history.size()); }
-    void GoBack();
-    void GoForward();
-    void Clear();
 
 private:
+    void Go(const std::string* path, NavHistory::Step step);
+    void RenderBreadcrumb(const std::string& path);
+
     NavigateCallback m_onNavigate;
-    std::string m_currentPath;
-    std::deque<std::string> m_history;
-    int m_historyPos = -1;
-    bool m_navigatingFromHistory = false;
-    static constexpr int MAX_HISTORY = 100;
+    NavHistory m_history;
 };
 
 } // namespace GGPKExp

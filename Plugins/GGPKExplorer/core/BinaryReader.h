@@ -13,7 +13,7 @@ public:
     template<typename T>
     T Read() {
         T val{};
-        if (m_pos + sizeof(T) > m_size) {
+        if (sizeof(T) > Remaining()) {
             m_valid = false;
             return val;
         }

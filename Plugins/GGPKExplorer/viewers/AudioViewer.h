@@ -16,23 +16,25 @@ public:
     void Clear() override;
     void Render() override;
 
-private:
-    struct AudioEngine;
-    std::unique_ptr<AudioEngine> m_engine;  // owning, PIMPL for miniaudio types
+    struct AudioEngine;   // in the .cpp: miniaudio stays out of this header
 
-    std::vector<uint8_t> m_data;  // kept alive for decoder
+private:
+    std::unique_ptr<AudioEngine> m_engine;
+
+    std::vector<uint8_t> m_data;  // the decoder reads from it while it plays
     std::string m_filename;
     bool m_playing = false;
     bool m_paused = false;
     float m_volume = 0.8f;
 
-    // Cached info
+    // Of the loaded file
     uint32_t m_sampleRate = 0;
     uint32_t m_channels = 0;
     uint64_t m_totalFrames = 0;
     float m_durationSec = 0.0f;
     std::string m_formatName;
 
+    void StopAtStart();
     void StopAndCleanup();
     static std::string DetectFormat(const std::string& filename);
     static std::string FormatTime(float seconds);

@@ -9,7 +9,7 @@ namespace GGPKExp {
 
 enum class ColumnType {
     Bool, I16, U16, I32, U32, F32, String, Row, ForeignRow, EnumRow, Array,
-    U8 // Appended to preserve type ordinals; stored as the existing uint32_t variant.
+    U8   // its CellValue is uint32_t
 };
 
 int GetTypeSize(ColumnType type);
@@ -19,13 +19,13 @@ struct ColumnDef {
     ColumnType type = ColumnType::I32;
     bool isArray = false;
     bool isInterval = false;
+    bool isHash = false;              // the name holds "hash": shown and exported as hex
     std::string refTable;
-    std::string refFile;              // NEW: single file-ref hint from schema (e.g. ".csd")
-    std::vector<std::string> refFiles; // NEW: multiple file-ref hints
+    std::string refFile;              // single file-ref hint from schema (e.g. ".csd")
+    std::vector<std::string> refFiles; // multiple file-ref hints
     int index = 0;
 };
 
-constexpr uint32_t NULL_MARKER_32 = 0xFEFEFEFE;
 constexpr uint64_t NULL_MARKER_64 = 0xFEFEFEFEFEFEFEFE;
 
 struct CellArray;
@@ -49,58 +49,72 @@ struct DatFile {
     std::string error;
 };
 
-DatFile Parse(const std::vector<uint8_t>& data);
+DatFile Parse(std::vector<uint8_t> data);
+// A null row key is std::monostate, as a scalar and inside an array.
 CellValue DecodeCell(const DatFile& dat, uint32_t rowIndex, uint32_t columnOffset, const ColumnDef& col);
 std::string DecodeString(const DatFile& dat, uint64_t varSectionOffset);
 int GetColumnByteSize(const ColumnDef& col);
 
-// Checked byte conversion shared by editing, importing, serialization and patches.
-uint32_t ParseU8Value(const std::string& text);
-uint8_t EncodeU8Value(const CellValue& value);
+// The column's name, or "Col<index>" when the schema gives none (many string columns have none):
+// the name of the exports, the search results and the replace preview.
+std::string ColumnLabel(const ColumnDef& col);
 
-// Serialize decoded rows back into .datc64 binary
+// The byte offset of every column within a row, and one more element: the row length.
+std::vector<uint32_t> ColumnOffsets(const std::vector<ColumnDef>& columns);
+
+// A row key that names no row: the -1 of an editor's Clear, or a negative number typed into one.
+// Only the 32-bit range counts. A key below it is no number anybody typed but bytes the schema
+// misreads (0xFEFEFEFEFEFEFE00: a null key read one byte off), and those are written back as read.
+inline bool IsNoRow(int64_t key) { return key < 0 && key >= INT32_MIN; }
+
+// Checked text -> number conversions shared by editing and importing. The whole text must be
+// the number (spaces around it are allowed); anything else throws.
+// Integers (Bool, F32, String and keys are no integer types): decimal within the type's range,
+// or 0x hex as the type's bit pattern (0xD3AC in an i16), the form hash columns are shown in.
+CellValue ParseIntegerValue(ColumnType type, const std::string& text);
+CellValue ToIntegerValue(ColumnType type, int64_t value);   // throws outside the type's range
+uint32_t ParseU8Value(const std::string& text);
+float ParseFloatValue(const std::string& text);
+
+// Decoded rows as a new .datc64 file. A text used by several cells is stored once; the second half
+// of an interval column is 0 (PatchIntervalSecondHalves). Throws for a value a u8 cannot hold.
 std::vector<uint8_t> Serialize(const std::vector<std::vector<CellValue>>& rows,
                                const std::vector<ColumnDef>& columns);
 
-// Interval-second-half side map: key = (row<<32)|col, value = the "_range" half.
-// CellValue is expected to match col.type (int32_t for I32/EnumRow, etc.).
+// The second ("_range") halves of interval cells by MakeIntervalKey, each of its column's value type.
 using IntervalSecondMap = std::unordered_map<uint64_t, CellValue>;
 
 inline uint64_t MakeIntervalKey(uint32_t row, uint32_t col) {
     return (static_cast<uint64_t>(row) << 32) | col;
 }
 
-// Read the second halves of every interval column out of an already-parsed
-// DatFile. Returned map can be fed to PatchIntervalSecondHalves after a
-// round-trip Serialize to preserve interval data that DecodeCell does not
-// return. Columns whose layout is unexpected (array/string) are skipped.
+// The second half of an interval cell (DecodeCell returns the first). std::monostate for a
+// column that is no interval, an interval array and a type without an interval layout.
+CellValue DecodeIntervalSecond(const DatFile& dat, uint32_t rowIndex, uint32_t columnOffset, const ColumnDef& col);
+
+// DecodeIntervalSecond of every row and column that has one.
 IntervalSecondMap ExtractIntervalSeconds(const DatFile& dat,
                                          const std::vector<ColumnDef>& columns);
 
-// Overwrite the interval secondary bytes in `bytes` (assumed to be the output
-// of Serialize with the same `columns`) using values from `seconds`. Entries
-// that do not reference an interval column or whose variant doesn't match the
-// column type are silently ignored (with an assert in debug). Safe if
-// `seconds` is empty — in that case this is a no-op.
+// Writes `seconds` into `bytes`, the output of Serialize for `rowCount` rows of the same `columns`.
+// An entry of no interval column is ignored; a value of another type writes 0 (a u8 one throws).
 void PatchIntervalSecondHalves(std::vector<uint8_t>& bytes,
                                uint32_t rowCount,
                                const std::vector<ColumnDef>& columns,
                                const IntervalSecondMap& seconds);
 
-// Edit descriptor for patch-based save (see ApplyEdits below).
 struct DatEdit {
     uint32_t rowIndex;
-    uint32_t columnIndex;   // Index into the ColumnDef vector passed to ApplyEdits.
+    uint32_t columnIndex;   // in the columns passed to ApplyEdits
     CellValue newValue;
-    bool editInterval2 = false; // true → edit the second half of an isInterval column.
+    bool editInterval2 = false;   // the second half of an interval column
 };
 
-// Patch-based save. Returns a new buffer where unedited bytes are byte-identical
-// to dat.rawData; edited cells are rewritten in-place for fixed-width types, or
-// written as new entries appended to the end of the var section for string/array
-// types (with deduplication against existing strings).
-// Returns empty vector if dat is invalid or schema row-length doesn't match dat.rowLength.
-// If edits.empty(), returns a copy of dat.rawData with no modifications.
+// dat.rawData with the edited cells written into it and every other byte unchanged. New texts and
+// array blocks go to the end of the data section; a text the file already holds, or two edits
+// share, is stored once. Skipped: an edit outside the table, and an array whose element type the
+// schema does not know. Empty when dat is invalid or its row length is not the columns'. Throws for
+// a value a u8 cannot hold.
 std::vector<uint8_t> ApplyEdits(const DatFile& dat,
                                  const std::vector<ColumnDef>& columns,
                                  const std::vector<DatEdit>& edits);

@@ -1,32 +1,27 @@
-// Texts in the program language (PluginI18n.h): lang/<code>.json next to the DLL, English
-// compiled in through lang_en.generated.h (python tools/plugin_i18n/gen.py Plugins/GGPKExplorer).
-// Only the chrome (this file and ui/) is translated; viewers/, core/ and the log stay English.
+// The texts a user reads here and in ui/ are translated: the rules are in ui/UiText.h.
 #include "../../POEFixer/plugin_sdk/PluginSDK.h"
 #include "lang_en.generated.h"   // the embedded English: once per DLL, after PluginSDK.h
 #include "GGPKExplorer.h"
 #include "core/PathUtils.h"
 #include "../../POEFixer/imgui/imgui.h"
 #include "lib/json.hpp"
-#include "../../POEFixer/imgui/IconsFontAwesome6.h"
+#include "ui/FileDialogs.h"
 #include <fstream>
 #include <filesystem>
 #include <algorithm>
-#include <cctype>
+#include <chrono>
 #include <future>
-#include <unordered_map>
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
-#include <commdlg.h>
-#include <shlobj.h>
 
 namespace fs = std::filesystem;
 using json = nlohmann::json;
 namespace I18n = PluginSDK::I18n;
 
-// Helper: format-then-log against the v6 LogService::Log(level, message).
+// `category` is the log level: "Error", "Warning", "Info" or "Debug" (the host logs any other word as Info).
 static void PluginLog(const PluginSDK::Context* ctx, const char* category, const char* fmt, ...) {
     if (!ctx) return;
     char buf[512];
@@ -37,7 +32,7 @@ static void PluginLog(const PluginSDK::Context* ctx, const char* category, const
     ctx->Log.Log(category, buf);
 }
 
-// The full-window busy overlay (loading, saving): a spinner and its text.
+// Over the whole window while the archive is loaded, closed or saved.
 static void DrawBusyOverlay(const char* text) {
     ImVec2 winPos = ImGui::GetWindowPos();
     ImVec2 winSize = ImGui::GetWindowSize();
@@ -59,149 +54,116 @@ static void DrawBusyOverlay(const char* text) {
         IM_COL32(255, 255, 255, 255), text);
 }
 
-// ---------------------------------------------------------------------------
-// Plugin lifecycle (v6 SDK: host calls PluginSDK_AttachHost between
-// CreatePlugin() and OnEnable(); ctx() and Directory() are populated by then).
-// ---------------------------------------------------------------------------
-
+// ctx() and DirectoryPath() are set before OnEnable: the host attaches the plugin right after
+// CreatePlugin().
 void GGPKExplorer::OnEnable(bool /*isGameAttached*/) {
     if (ctx()->ImGuiContext)
         ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
     LoadSettings();
 
-    // Load persisted UI settings (panel state + playback speed). First-run
-    // miss is harmless — struct keeps its default-constructed values.
-    //
-    // Host calls SetContext BEFORE SetPluginDirectory, so loading here (in
-    // OnEnable) guarantees Directory() is populated.
-    GGPKExp::LoadUiSettings(DirectoryPath(), m_uiSettings);
-
-    // Mark as loaded regardless of whether ui.json existed — we're now
-    // committing to persist UI settings for this session. Without this flag,
-    // SaveSettings() would refuse to write and overwrite would be prevented.
-    m_uiSettingsLoaded = true;
-
-    // Propagate to ContentPanel — which caches and forwards to the model
-    // viewer at viewer-init time (it doesn't exist until SetD3DDevice).
+    // The model view and the skill tree read these through the pointers; ContentPanel hands them
+    // on to its viewers (made when the first archive is shown).
     m_ContentPanel.SetAnimPanelState(&m_uiSettings.animPanel);
     m_ContentPanel.SetPlaybackSpeedPtr(&m_uiSettings.playbackSpeed);
     m_ContentPanel.SetUiSettings(&m_uiSettings);
     m_ContentPanel.SetViewSettings(&m_uiSettings.meshView);
     m_ContentPanel.SetInitialPlaybackSpeed(m_uiSettings.playbackSpeed);
 
-    // Phase 7 / T23 — push persisted editor panel width. ContentPanel caches
-    // it until DatViewer is lazily created (InitViewers picks it up there).
-    m_ContentPanel.SetDatEditorPanelWidth(m_datEditorPanelWidth);
-
-    // Create async task runner for non-blocking operations
     if (!m_taskRunner) {
         m_taskRunner = std::make_unique<GGPKExp::AsyncTaskRunner>(2);
     }
 
-    // Pass schema and task runner to DatViewer inside ContentPanel. The DAT schema itself loads
-    // in the background (PollDatSchema, started at the end of OnEnable and polled every frame);
-    // until it is there the DAT views show "Waiting for game data".
+    // The runner first: the viewers made before the plugin was last turned off live on, and
+    // SetDatSchema hands them the panel's runner again. The schema may still be empty here: until
+    // PollDatSchema has loaded it the DAT views show "Waiting for game data".
+    m_ContentPanel.SetTaskRunner(m_taskRunner.get());
     m_ContentPanel.SetDatSchema(CurrentDatSchema());
-    if (m_taskRunner) {
-        m_ContentPanel.SetTaskRunner(m_taskRunner.get());
-    }
 
-    // Wire up NavigationBar callback
-    m_NavBar.SetOnNavigate([this](const std::string& path) {
-        NavigateToPath(path);
+    const auto log = [this](const char* category, const char* message) { ctx()->Log.Log(category, message); };
+    const auto navigate = [this](const std::string& path) { NavigateTo(path); };
+
+    m_ContentPanel.SetManager(&m_Manager);
+    m_ContentPanel.SetLogCallback([log](const char* category, const std::string& message) { log(category, message.c_str()); });
+    m_ContentPanel.SetOnWritten([this](const std::string& path, int64_t size) {
+        m_Tree.SetFileSize(path, size);
+        m_StatusBar.totalSize = m_Tree.GetTotalSize();
+        m_StatusBar.selectedSize = size;
+        m_shownFileChanged = false;   // the user's version replaced the other one
+        m_StatusBar.Say({ I18n::Key("save_done"), { { "name", m_StatusBar.selectedName } } });
+    });
+    m_ContentPanel.SetOnSaveFailed([this](const std::string& reason) {
+        m_StatusBar.Fail({ I18n::Key("save_failed"), { { "reason", reason } } });
     });
 
-    // Register keyboard shortcuts
-    m_shortcuts = std::make_unique<GGPKExp::KeyboardShortcuts>();
-    // Quick Jump dialog
+    m_TreePanel.SetTree(&m_Tree);
+    m_TreePanel.SetOnSelect([this](const GGPKExp::SelectedEntry& entry) {
+        GGPKExp::ShellRequest request;
+        request.path = entry.path;
+        request.reveal = false;   // it is on screen, under the mouse
+        m_requests.Post(std::move(request));
+    });
+    m_NavBar.SetOnNavigate([this](const std::string& path, GGPKExp::NavHistory::Step step) {
+        NavigateTo(path, -1, -1, step);
+    });
+
     m_quickJump = std::make_unique<GGPKExp::QuickJumpDialog>();
-    m_quickJump->SetOnNavigate([this](const std::string& path) {
-        NavigateToPath(path);
-    });
-
-    // Bookmark manager
+    m_quickJump->SetTree(&m_Tree);
+    m_quickJump->SetOnNavigate(navigate);
     m_bookmarkMgr = std::make_unique<GGPKExp::BookmarkManager>();
 
-    // Extract dialog
     m_extractDialog = std::make_unique<GGPKExp::ExtractDialog>();
     m_extractDialog->SetManager(&m_Manager);
     m_extractDialog->SetTree(&m_Tree);
-    m_extractDialog->SetTreePanel(&m_TreePanel);
-    m_extractDialog->SetContentPanel(&m_ContentPanel);
     m_extractDialog->SetStatusBar(&m_StatusBar);
-    m_extractDialog->SetLogCallback([this](const char* category, const char* message) {
-        ctx()->Log.Log(category, message);
-    });
+    m_extractDialog->SetLogCallback(log);
+    m_extractDialog->SetOnReplaced([this](const std::string& path, int64_t size) { FilesWritten({ { path, size } }); });
 
-    // Save As exporter (tree-level .datc64/.dds format conversion)
     m_saveAsExporter = std::make_unique<GGPKExp::SaveAsExporter>();
     m_saveAsExporter->SetManager(&m_Manager);
     m_saveAsExporter->SetTree(&m_Tree);
-    m_saveAsExporter->SetTreePanel(&m_TreePanel);
     m_saveAsExporter->SetStatusBar(&m_StatusBar);
     m_saveAsExporter->SetSchema(CurrentDatSchema());
-    m_saveAsExporter->SetLogCallback([this](const char* category, const char* message) {
-        ctx()->Log.Log(category, message);
+    m_saveAsExporter->SetLogCallback(log);
+
+    m_SearchDialog.SetTree(&m_Tree);
+    m_SearchDialog.SetManager(&m_Manager);
+    m_SearchDialog.SetDatSchema(CurrentDatSchema());
+    m_SearchDialog.SetFileSearcher(&m_FileSearcher);
+    m_SearchDialog.SetContentSearcher(&m_ContentSearcher);
+    m_SearchDialog.SetDatSearcher(&m_DatSearcher);
+    m_SearchDialog.SetStatusBar(&m_StatusBar);
+    m_SearchDialog.SetLogCallback(log);
+    m_SearchDialog.SetOnResults([this](GGPKExp::SearchResult result) {
+        m_ResultsPanel.ShowSearchResults(std::move(result));
+    });
+    m_SearchDialog.SetOnReplaceLog([this](std::vector<GGPKExp::ReplaceResult> results, bool stopped) {
+        std::vector<std::pair<std::string, int64_t>> files;
+        files.reserve(results.size());
+        for (const auto& result : results) files.emplace_back(result.path, result.newSize);
+        FilesWritten(files);
+        m_ResultsPanel.ShowReplaceLog(std::move(results), stopped);
+    });
+    const auto openMatch = [this](const std::string& path, int position, bool isRow) {
+        NavigateTo(path, isRow ? -1 : position, isRow ? position : -1);
+    };
+    m_SearchDialog.SetOnNavigate(openMatch);
+    m_ResultsPanel.SetOnNavigate(openMatch);
+
+    RegisterShortcuts();
+
+    GGPKExp::FileDialogs::Shared().SetOnRefused([this](GGPKExp::FileDialogs::Refusal why) {
+        if (why == GGPKExp::FileDialogs::Refusal::AlreadyOpen)
+            m_StatusBar.Fail({ I18n::Key("dialog_already_open"), {} });
+        else
+            m_StatusBar.Fail({ I18n::Key("error_detail"), { { "detail", "no thread could be started" } } });
     });
 
-    // Ctrl+P: Quick Jump
-    m_shortcuts->Register(ImGuiKey_P, true, false, false, [this]() {
-        if (m_quickJump) m_quickJump->Open();
-    });
-    // Ctrl+Shift+F: Global search
-    m_shortcuts->Register(ImGuiKey_F, true, true, false, [this]() {
-        m_SearchDialog.Open({}, false);
-    });
-    // Ctrl+F: Find in context
-    m_shortcuts->Register(ImGuiKey_F, true, false, false, [this]() {
-        if (!m_SelectedFilePath.empty()) {
-            if (m_SelectedIsDirectory)
-                m_SearchDialog.Open(0, m_SelectedFilePath, false);
-            else
-                m_SearchDialog.Open(1, m_SelectedFilePath, true);
-        }
-    });
-    // Ctrl+R: Replace in context
-    m_shortcuts->Register(ImGuiKey_R, true, false, false, [this]() {
-        if (!m_SelectedFilePath.empty()) {
-            m_SearchDialog.Open(1, m_SelectedFilePath, m_SelectedIsDirectory ? false : true);
-        }
-    });
-    // Alt+Left: Navigate back
-    m_shortcuts->Register(ImGuiKey_LeftArrow, false, false, true, [this]() {
-        m_NavBar.GoBack();
-    });
-    // Alt+Right: Navigate forward
-    m_shortcuts->Register(ImGuiKey_RightArrow, false, false, true, [this]() {
-        m_NavBar.GoForward();
-    });
-    // Ctrl+D: Toggle bookmark
-    m_shortcuts->Register(ImGuiKey_D, true, false, false, [this]() {
-        if (!m_SelectedFilePath.empty()) {
-            m_Tree.SetBookmark(m_SelectedFilePath, !m_Tree.IsBookmarked(m_SelectedFilePath));
-        }
-    });
-    // F5: Reload
-    m_shortcuts->Register(ImGuiKey_F5, false, false, false, [this]() {
-        if (m_Manager.IsOpen() && !m_ggpkLoadPending && m_taskRunner) {
-            m_GgpkPath = m_Manager.GetOpenedPath();
-            ResetLoadedState();
-            StartLoad();
-        }
-    });
-    // Escape: Close popups
-    m_shortcuts->Register(ImGuiKey_Escape, false, false, false, [this]() {
-        if (m_quickJump) m_quickJump->Close();
-        m_SearchDialog.Close();
-        if (m_bookmarkMgr) m_bookmarkMgr->Close();
-    });
-
-    // Init Oodle (hardcoded path)
+    // The program's copy of the Oodle DLL
     if (!m_OodleInitialized) {
-        m_OodleInitialized = GGPKExp::GGPKManager::InitOodle("");
+        m_OodleInitialized = GGPKExp::GGPKManager::InitOodle();
     }
 
-    // Pre-fill path but don't auto-load
+    // Only the path is filled in: the archive opens on Load.
     if (m_GgpkPath.empty()) {
         std::string ggpkPath = ReadSmootherGGPKPath();
         std::error_code ec;
@@ -216,12 +178,53 @@ void GGPKExplorer::OnEnable(bool /*isGameAttached*/) {
     PluginLog(ctx(), "Info", "GGPKExplorer enabled");
 }
 
-// ---------------------------------------------------------------------------
-// DAT schema: game data the host installs and updates (Game Data v2, desktop
-// 371+: PSDK_GAMEDATA_GROUP_DAT_SCHEMA). Loaded off the drawing thread, again
-// whenever its revision moves; an older host (revision 0) ships the file with
-// the program, so it loads once.
-// ---------------------------------------------------------------------------
+void GGPKExplorer::RegisterShortcuts() {
+    using GGPKExp::KeyChord;
+    m_shortcuts = std::make_unique<GGPKExp::KeyboardShortcuts>();
+    const auto add = [this](ImGuiKey key, KeyChord chord, std::function<void()> action) {
+        m_shortcuts->Register(key, chord, std::move(action));
+    };
+
+    add(ImGuiKey_P, KeyChord{ .ctrl = true }, [this]() {
+        if (m_Manager.IsOpen()) m_quickJump->Open();
+    });
+    add(ImGuiKey_F, KeyChord{ .ctrl = true, .shift = true, .inSearchDialog = true }, [this]() {
+        m_SearchDialog.Open(GGPKExp::SearchDialog::FindFile, {});
+    });
+    add(ImGuiKey_F, KeyChord{ .ctrl = true, .inSearchDialog = true }, [this]() {
+        OpenSearchHere(m_SelectedIsDirectory ? GGPKExp::SearchDialog::FindFile : GGPKExp::SearchDialog::FindReplace);
+    });
+    add(ImGuiKey_R, KeyChord{ .ctrl = true, .inSearchDialog = true }, [this]() {
+        OpenSearchHere(GGPKExp::SearchDialog::FindReplace);
+    });
+    add(ImGuiKey_LeftArrow, KeyChord{ .alt = true, .repeat = true }, [this]() { m_NavBar.GoBack(); });
+    add(ImGuiKey_RightArrow, KeyChord{ .alt = true, .repeat = true }, [this]() { m_NavBar.GoForward(); });
+    // Not while typing: in the text editor Ctrl+D adds a cursor.
+    add(ImGuiKey_D, KeyChord{ .ctrl = true, .whileTyping = false }, [this]() {
+        if (m_SelectedFilePath.empty()) return;
+        if (m_Tree.IsBookmarked(m_SelectedFilePath))
+            m_Tree.RemoveBookmark(m_SelectedFilePath);
+        else
+            m_Tree.SetBookmark(m_SelectedFilePath, 0);
+    });
+    add(ImGuiKey_F5, KeyChord{}, [this]() {
+        if (m_Manager.IsOpen()) m_requests.Post(GGPKExp::ShellRequest::Archive(GGPKExp::ShellRequest::Kind::Reload));
+    });
+    // The windows of the tab; each also closes itself while it has the focus (EscapeClosesWindow).
+    add(ImGuiKey_Escape, KeyChord{ .whileTyping = false }, [this]() {
+        m_SearchDialog.Close();
+        m_bookmarkMgr->Close();
+    });
+}
+
+void GGPKExplorer::OpenSearchHere(GGPKExp::SearchDialog::Tab tab) {
+    if (m_SelectedFilePath.empty()) return;
+    m_SearchDialog.Open(tab, { { m_SelectedFilePath, m_SelectedIsDirectory, nullptr } });
+}
+
+// The DAT schema is game data the host installs and updates (PSDK_GAMEDATA_GROUP_DAT_SCHEMA). It is
+// loaded off the drawing thread, again whenever its revision moves. A host before desktop 371 always
+// answers revision 0 and ships the file with the program, so it loads once.
 
 // The schema in use: the newest one loaded, or an empty (not loaded) one before the first load.
 GGPKExp::DatSchema* GGPKExplorer::CurrentDatSchema() {
@@ -269,8 +272,8 @@ void GGPKExplorer::PollDatSchema() {
     wchar_t exePath[MAX_PATH]{};
     const DWORD len = GetModuleFileNameW(NULL, exePath, MAX_PATH);
     if (len == 0 || len >= MAX_PATH) return;
-    // fs::path keeps the native wide form: path::string() throws under the default C locale
-    // when the program folder has non-ASCII characters (Cyrillic etc.).
+    // Kept as an fs::path: path::string() throws when the program folder has characters outside
+    // the ANSI code page.
     const fs::path schemaPath = fs::path(exePath).parent_path() / "Resources" / "dat-schema" / "schema.min.json";
     std::error_code ec;
     if (!fs::exists(schemaPath, ec)) {
@@ -287,35 +290,45 @@ void GGPKExplorer::PollDatSchema() {
         } catch (...) {
             schema->FailUnexpected(nullptr);
         }
-        // Not loaded: GetError() says why (the views show it); the next revision tries again.
+        // A load that failed always has a reason for the views to show.
         if (!schema->IsLoaded() && schema->GetError().empty()) schema->FailUnexpected(nullptr);
         return schema;
     });
 }
 
 void GGPKExplorer::OnDisable() {
-    // Flush any pending UI settings before shutdown so nothing is lost.
-    // Gated on m_uiSettingsLoaded: without it we might write defaults to
-    // ui.json when the plugin was never actually enabled this session.
-    if (m_uiSettingsLoaded && m_uiSettingsDirtyTickMs != 0) {
-        GGPKExp::SaveUiSettings(DirectoryPath(), m_uiSettings);
+    if (m_uiSettingsDirtyTickMs != 0) {
+        m_uiSettingsFile->Save(GGPKExp::UiSettingsToJson(m_uiSettings));
         m_uiSettingsDirtyTickMs = 0;
     }
 
     m_shortcuts.reset();
+
+    // An open or close in flight finishes first: the archive is closed below.
+    if (m_archiveTask.valid()) {
+        m_archiveTask.wait();
+        m_archiveTask = {};
+    }
+
+    // Nobody can be asked any more.
+    if (m_ContentPanel.HasUnsavedEdits())
+        PluginLog(ctx(), "Warning", "GGPKExplorer: unsaved changes in %s are dropped", m_ContentPanel.ShownPath().c_str());
+
+    // Every job is cancelled and joined, written files are saved, then the archive closes.
+    StopBackgroundJobs();
+    GGPKExp::FileDialogs::Shared().SetOnRefused(nullptr);
+    if (m_Manager.HasPendingWrites()) {
+        std::string error;
+        if (!m_Manager.FlushWrites(&error))
+            PluginLog(ctx(), "Error", "GGPKExplorer: saving the replaced files failed: %s", error.c_str());
+    }
+    DropArchiveViews();
+    m_Manager.Close();
+    m_Tree.Clear();
+    m_StatusBar.ClearMessage();
+
     m_quickJump.reset();
     m_bookmarkMgr.reset();
-
-    // An open in flight finishes first (no job runs while it does): its archive is closed below.
-    if (m_openFuture.valid()) {
-        try {
-            (void)m_openFuture.get();
-        } catch (...) {}
-    }
-    m_ggpkLoadPending = false;
-
-    // Every job is cancelled and joined, replaced files are saved, then the archive closes.
-    ResetLoadedState();
     m_extractDialog.reset();
     m_saveAsExporter.reset();
 
@@ -323,14 +336,13 @@ void GGPKExplorer::OnDisable() {
     if (m_datSchemaLoad.valid()) {
         m_datSchemaLoad.wait();
     }
+    // The viewers outlive the runner (the plugin object is kept while it is off). DropArchiveViews
+    // cleared them, so none of their tasks is waited for any more.
+    m_ContentPanel.SetTaskRunner(nullptr);
     m_taskRunner.reset();
 
     PluginLog(ctx(), "Info", "GGPKExplorer disabled");
 }
-
-// ---------------------------------------------------------------------------
-// Archive lifecycle
-// ---------------------------------------------------------------------------
 
 bool GGPKExplorer::AnyJobRunning() const {
     return (m_extractDialog && m_extractDialog->IsExtractRunning())
@@ -340,45 +352,34 @@ bool GGPKExplorer::AnyJobRunning() const {
 }
 
 // Cancels and joins every job that reads the archive or walks the tree. The DAT viewer's
-// reference scan and row decode stop with ContentPanel::Clear (DatViewer::Clear cancels and
-// waits for them). The auto-flush is waited for (a save is never cut short).
+// reference scan and row decode stop with ContentPanel::Clear (DropArchiveViews). A save to disk
+// is waited for, never cut short. The model view's texture reader is only cancelled (see "Archive
+// lifecycle" in GGPKExplorer.h).
 void GGPKExplorer::StopBackgroundJobs() {
+    GGPKExp::FileDialogs::Shared().Close();
+    if (m_quickJump) m_quickJump->Stop();
     m_FileSearcher.CancelAndJoin();
     m_ContentSearcher.CancelAndJoin();
     if (m_extractDialog) m_extractDialog->JoinExtractThread();
     if (m_saveAsExporter) m_saveAsExporter->CancelAndJoin();
-    m_ContentPanel.Clear();
-    if (m_saveFuture.valid()) {
-        std::string error;
-        try {
-            error = m_saveFuture.get();
-        } catch (...) {
-            error = "unknown error";
-        }
-        if (!error.empty())
-            PluginLog(ctx(), "Error", "GGPKExplorer: saving the replaced files failed: %s", error.c_str());
-    }
-    m_savePending = false;
+    if (m_saveFuture.valid()) TakeSaveResult(m_saveFuture.get());
 }
 
-// Replaced files not saved yet: saved now (the jobs are stopped), before the archive closes.
-void GGPKExplorer::FlushPendingWrites() {
-    if (!m_Manager.HasPendingWrites()) return;
-    std::string error;
-    if (!m_Manager.FlushWrites(&error))
-        PluginLog(ctx(), "Error", "GGPKExplorer: saving the replaced files failed: %s", error.c_str());
-}
-
-// Back to "nothing loaded" (Load, Unload, F5, OnDisable): jobs stopped, writes saved, the
-// archive closed, the tree and every view of it reset.
-void GGPKExplorer::ResetLoadedState() {
-    StopBackgroundJobs();
-    FlushPendingWrites();
-    m_Manager.Close();
-    m_Tree.Clear();
-    m_NavBar.Clear();
-    m_TreePanel.ClearSelection();
+// Nothing on screen names a file, a record or a node of the archive any more.
+void GGPKExplorer::DropArchiveViews() {
     m_SearchDialog.DiscardPending();
+    if (m_extractDialog) {
+        m_extractDialog->PollJob();
+        m_extractDialog->CloseExtractOptions();
+    }
+    if (m_saveAsExporter) m_saveAsExporter->PollJob();
+    m_ContentPanel.Clear();
+    m_ResultsPanel.Clear();
+    m_TreePanel.ClearSelection();
+    m_NavBar.Clear();
+    m_requests.Clear();
+    m_shownFileChanged = false;
+    m_flush.Reset();
     m_SelectedFilePath.clear();
     m_SelectedIsDirectory = false;
     m_StatusBar.fileCount = 0;
@@ -386,603 +387,74 @@ void GGPKExplorer::ResetLoadedState() {
     m_StatusBar.totalSize = 0;
     m_StatusBar.selectedName.clear();
     m_StatusBar.selectedSize = -1;
-    m_StatusBar.progress.store(0.0f);
-    m_StatusBar.progressActive.store(false);
-    m_StatusBar.progressLabel = {};
-    m_isLoaded = false;
 }
 
-// Opens m_GgpkPath on the task runner; RenderMainContent shows the spinner until FinishLoad.
-void GGPKExplorer::StartLoad() {
-    if (m_GgpkPath.empty() || !m_taskRunner) return;
-    if (!m_OodleInitialized) {
-        m_OodleInitialized = GGPKExp::GGPKManager::InitOodle("");
-        if (m_OodleInitialized) {
-            PluginLog(ctx(), "Info", "GGPKExplorer: Oodle initialized");
-        }
+// Closes the archive and, for Load and F5, opens m_GgpkPath: on a thread, because listing the
+// files, making the tree's nodes and freeing the old ones takes seconds. RenderMainContent shows
+// the spinner until FinishArchiveTask. The old archive is gone before the new one is read, so two
+// are never in memory at once.
+void GGPKExplorer::CloseArchive(bool openAgain) {
+    StopBackgroundJobs();
+    DropArchiveViews();
+    if (openAgain && !m_OodleInitialized) {
+        m_OodleInitialized = GGPKExp::GGPKManager::InitOodle();
+        if (m_OodleInitialized) PluginLog(ctx(), "Info", "GGPKExplorer: Oodle initialized");
     }
-    m_ggpkLoadPending = true;
-    m_openFuture = m_Manager.OpenAsync(m_GgpkPath, *m_taskRunner);
+
+    m_openError.clear();
+    m_archiveOpens = openAgain;
+    // The task holds the last pointer to the old file tree, so its nodes are freed there too.
+    auto work = [this, path = openAgain ? m_GgpkPath : std::string(), old = m_Manager.GetTree()]() mutable {
+        try {
+            m_Manager.Close();
+            old.reset();
+            return path.empty() ? GGPKExp::Result<void>::Ok() : m_Manager.Open(path);
+        } catch (...) {   // Open reports its own errors
+            return GGPKExp::Result<void>::Fail("not enough memory to open the archive");
+        }
+    };
+    m_Tree.Clear();
+    m_archiveTask = std::async(std::launch::async, std::move(work));
 }
 
-// The drawing thread, once the open finished: the tree and every view of the archive.
-void GGPKExplorer::FinishLoad(const GGPKExp::Result<void>& result) {
-    m_ggpkLoadPending = false;
-    if (!result) {
-        m_isLoaded = false;
-        PluginLog(ctx(), "Error", "GGPKExplorer: failed to open: %s", result.error.c_str());
+void GGPKExplorer::FinishArchiveTask(const GGPKExp::Result<void>& opened) {
+    if (!m_archiveOpens) return;   // it was only closed
+    if (!opened) {
+        m_openError = opened.error;
+        PluginLog(ctx(), "Error", "GGPKExplorer: failed to open: %s", m_openError.c_str());
         return;
     }
+    const char* mode = (m_Manager.GetMode() == GGPKExp::SourceMode::StandaloneGGPK) ? "GGPK" : "Bundles";
+    PluginLog(ctx(), "Info", "GGPKExplorer: opened %s (mode: %s)", m_GgpkPath.c_str(), mode);
 
-    {
-        const char* modeStr = (m_Manager.GetMode() == GGPKExp::SourceMode::StandaloneGGPK) ? "GGPK" : "Bundles";
-        PluginLog(ctx(), "Info", "GGPKExplorer: opened %s (mode: %s)", m_GgpkPath.c_str(), modeStr);
-    }
-    auto savedBookmarks = m_Tree.GetBookmarks();
     m_Tree.BuildFromManager(m_Manager);
-    if (!savedBookmarks.empty())
-        m_Tree.SetBookmarks(std::move(savedBookmarks));
-    m_ContentPanel.SetManager(&m_Manager);
-    m_ContentPanel.SetVirtualTree(&m_Tree);
     if (ctx()->D3DDevice)
         m_ContentPanel.SetD3DDevice(static_cast<ID3D11Device*>(ctx()->D3DDevice));
-    m_TreePanel.SetTree(&m_Tree);
-    if (m_quickJump) m_quickJump->SetTree(&m_Tree);
-    m_TreePanel.SetOnSelect([this](const GGPKExp::TreeEntry& entry) {
-        m_SelectedFilePath = entry.fullPath;
-        m_SelectedIsDirectory = entry.isDirectory;
-        m_StatusBar.selectedName = entry.name;
-        m_StatusBar.selectedSize = entry.fileSize;
-        m_NavBar.Navigate(entry.fullPath);
-        if (!entry.isDirectory) {
-            m_ContentPanel.LoadFile(entry.fullPath, entry.name,
-                                    entry.fileSize, entry.type, entry.nodePtr);
-        } else {
-            m_ContentPanel.Clear();
-        }
-    });
-    m_SearchDialog.SetTree(&m_Tree);
-    m_SearchDialog.SetManager(&m_Manager);
-    m_SearchDialog.SetDatSchema(CurrentDatSchema());
-    m_SearchDialog.SetFileSearcher(&m_FileSearcher);
-    m_SearchDialog.SetContentSearcher(&m_ContentSearcher);
-    m_SearchDialog.SetDatSearcher(&m_DatSearcher);
-    m_SearchDialog.SetOnResults([this](const GGPKExp::SearchResult& sr) {
-        m_ResultsPanel.ShowSearchResults(sr);
-    });
-    m_SearchDialog.SetOnReplaceLog([this](const std::vector<GGPKExp::ReplaceResult>& rr) {
-        m_ResultsPanel.ShowReplaceLog(rr);
-    });
-    m_SearchDialog.SetLogCallback([this](const char* category, const char* message) {
-        ctx()->Log.Log(category, message);
-    });
-    m_SearchDialog.SetOnNavigateToLine([this](const std::string& p, int line) {
-        NavigateToPath(p);
-        m_ContentPanel.ScrollToLine(line);
-    });
-    m_ResultsPanel.SetOnNavigate([this](const std::string& p, int line, bool isDatRow) {
-        NavigateToPath(p);
-        if (line >= 0) {
-            if (isDatRow)
-                m_ContentPanel.ScrollToRow(line);
-            else
-                m_ContentPanel.ScrollToLine(line);
-        }
-    });
-    m_isLoaded = true;
-
-    // Populate status bar
     m_StatusBar.fileCount = m_Tree.GetFileCount();
     m_StatusBar.dirCount = m_Tree.GetDirCount();
     m_StatusBar.totalSize = m_Tree.GetTotalSize();
 }
 
-// ---------------------------------------------------------------------------
-// NavigateToPath — shared navigation logic for tree, search, breadcrumb, etc.
-// ---------------------------------------------------------------------------
+void GGPKExplorer::TickJobs() {
+    if (m_archiveTask.valid()) return;   // no job runs, and m_Manager is the task's
 
-void GGPKExplorer::NavigateToPath(const std::string& path) {
-    if (path.empty()) return;
+    m_SearchDialog.PollJobs();
+    m_extractDialog->PollJob();
+    m_saveAsExporter->PollJob();
 
-    m_Tree.ExpandTo(path);
-    uint32_t idx = m_Tree.FindByPath(path);
-    if (idx != UINT32_MAX) {
-        const auto& flatList = m_Tree.GetFlatList();
-        const auto& entry = flatList[idx];
-        m_TreePanel.SetSelectedPath(path);
-        m_TreePanel.RevealSelected();
-        m_SelectedFilePath = path;
-        m_SelectedIsDirectory = entry.isDirectory;
-        m_StatusBar.selectedName = entry.name;
-        m_StatusBar.selectedSize = entry.fileSize;
-        m_NavBar.Navigate(path);
-        if (!entry.isDirectory) {
-            m_ContentPanel.LoadFile(entry.fullPath, entry.name,
-                                    entry.fileSize, entry.type, entry.nodePtr);
-        } else {
-            m_ContentPanel.Clear();
-        }
-    }
-}
+    if (m_saveFuture.valid() && m_saveFuture.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+        TakeSaveResult(m_saveFuture.get());
 
-// ---------------------------------------------------------------------------
-// DrawUI -- main window
-// ---------------------------------------------------------------------------
+    // The program sends clicks of its own while it trades: a dialog above the game would catch
+    // them. Its answer reads, writes or extracts files of the archive, which would hold this thread
+    // until a save to disk that runs has ended: it is taken after that, and before the next one.
+    if (auto& dialogs = GGPKExp::FileDialogs::Shared(); dialogs.IsOpen())
+        dialogs.Poll(ctx()->Game.IsHostAutomationActive(), !m_flush.Running());
 
-void GGPKExplorer::DrawUI() {
-    // All UI is rendered in DrawSettings() to appear in the plugin tab directly
-}
-
-void GGPKExplorer::RenderMainContent() {
-    if (!HostCompatible()) return;
-    if (ctx()->ImGuiContext)
-        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
-
-    // ====================================================================
-    // One-time FontAwesome6 atlas sanity check (Phase 7 gate).
-    // Runs on first render — by now the host has built its font atlas.
-    // Probes ICON_FA_PEN (U+F304) which lives in the FA6 glyph block; if
-    // missing, the host did not merge FA6 into the active atlas and DatViewer
-    // icons will need text fallbacks.
-    // ====================================================================
-    // The host rebuilds its atlas when the language changes (every ImFont is new then, with a new
-    // FontId): probe again for the new atlas.
-    ImGuiIO& atlasIo = ImGui::GetIO();
-    const unsigned int atlasFontId = atlasIo.Fonts->Fonts.Size > 0 ? atlasIo.Fonts->Fonts[0]->FontId : 0u;
-    if (m_fa6Checked && (m_fa6Atlas != atlasIo.Fonts || m_fa6AtlasFontId != atlasFontId))
-        m_fa6Checked = false;
-    if (!m_fa6Checked) {
-        m_fa6Checked = true;
-        m_fa6Atlas = atlasIo.Fonts;
-        m_fa6AtlasFontId = atlasFontId;
-        ImGuiIO& io = ImGui::GetIO();
-        m_fa6Available = false;
-
-        // Probe ICON_FA_PEN (U+F304). The host merges FA6 onto Fonts[0]
-        // (primary) and then *adds* a separate monospace entry as Fonts[1]
-        // (NOT merged). So Fonts.back() is NOT a reliable probe target.
-        // Iterate all loaded fonts and succeed if any one has the glyph —
-        // robust to font-ordering changes in the host atlas.
-        const ImWchar fa6Probe = static_cast<ImWchar>(0xf304);
-        for (ImFont* f : io.Fonts->Fonts) {
-            if (f && f->IsGlyphInFont(fa6Probe)) {
-                m_fa6Available = true;
-                break;
-            }
-        }
-
-        if (!m_fa6Available) {
-            PluginLog(ctx(), "GGPKExplorer",
-                "[warn] FontAwesome6 glyphs not in any loaded font - icons will fall back to text labels");
-        }
-        // Propagate to ContentPanel so DatViewer gets it on lazy init or next
-        // SetFA6Available call.
-        m_ContentPanel.SetFA6Available(m_fa6Available);
-    }
-
-    // DAT schema: adopt a finished load, reload when the host updated the game data.
-    PollDatSchema();
-
-    // NOTE: UI settings debounced save lives AFTER ContentPanel::Render (see
-    // below). Polling here would miss same-frame speed edits because the
-    // viewer only commits the new speed during its Render() call.
-
-    // ====================================================================
-    // Async GGPK load — non-blocking, spinner while loading
-    // ====================================================================
-    if (m_ggpkLoadPending) {
-        if (m_openFuture.valid() &&
-            m_openFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            GGPKExp::Result<void> result = GGPKExp::Result<void>::Fail("Unknown error while opening the game files");
-            try {
-                result = m_openFuture.get();
-            } catch (...) {}
-            FinishLoad(result);
-            return; // skip rest of rendering this frame
-        }
-
-        // Still loading — draw spinner overlay
-        DrawBusyOverlay(I18n::Tr("status_loading"));
-        return; // skip rest of rendering this frame
-    }
-
-    // ====================================================================
-    // Async save — non-blocking, spinner while flushing writes
-    // ====================================================================
-    if (m_savePending) {
-        if (m_saveFuture.valid() &&
-            m_saveFuture.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready) {
-            std::string error;
-            try {
-                error = m_saveFuture.get();
-            } catch (...) {
-                error = "unknown error";
-            }
-            if (!error.empty())
-                PluginLog(ctx(), "Error", "GGPKExplorer: saving the replaced files failed: %s", error.c_str());
-            m_savePending = false;
-        } else {
-            // Still saving — draw spinner overlay
-            DrawBusyOverlay(I18n::Tr("status_saving"));
-            return; // skip rest of rendering this frame
-        }
-    }
-
-    // ====================================================================
-    // Keyboard shortcuts (delegated to KeyboardShortcuts component)
-    // ====================================================================
-    if (m_shortcuts) {
-        m_shortcuts->ProcessInput();
-    }
-
-    // ====================================================================
-    // Toolbar row
-    // ====================================================================
-    {
-        // Path label
-        ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(I18n::Tr("toolbar_path"));
-        ImGui::SameLine();
-
-        // Path input — fixed width
-        float inputW = 1000.0f;
-        float availW = ImGui::GetContentRegionAvail().x;
-        if (inputW > availW * 0.5f) inputW = availW * 0.5f;
-        if (inputW < 150.0f) inputW = 150.0f;
-
-        // Editable path field backed by m_GgpkPath
-        char pathBuf[1024];
-        size_t copyLen = m_GgpkPath.size() < sizeof(pathBuf) - 1 ? m_GgpkPath.size() : sizeof(pathBuf) - 1;
-        memcpy(pathBuf, m_GgpkPath.c_str(), copyLen);
-        pathBuf[copyLen] = '\0';
-
-        ImGui::SetNextItemWidth(inputW);
-        if (ImGui::InputText("##GgpkPath", pathBuf, sizeof(pathBuf))) {
-            m_GgpkPath = pathBuf;
-        }
-
-        ImGui::SameLine();
-
-        // "..." button — opens file dialog for .ggpk files
-        if (ImGui::Button("...", ImVec2(32.0f, 0.0f))) {
-            wchar_t filePath[MAX_PATH] = {};
-            GGPKExp::DialogFilter filter;
-            filter.Add(I18n::Tr("dialog_filter_game_files"), L"*.ggpk;_.index.bin")
-                  .Add(I18n::Tr("dialog_filter_ggpk_files"), L"*.ggpk")
-                  .Add(I18n::Tr("dialog_filter_index_files"), L"_.index.bin")
-                  .Add(I18n::Tr("dialog_filter_all_files"), L"*.*");
-            const std::wstring title = GGPKExp::Wide(I18n::Tr("dialog_select_game_file"));
-            OPENFILENAMEW ofn = {};
-            ofn.lStructSize = sizeof(ofn);
-            ofn.hwndOwner = nullptr;
-            ofn.lpstrFilter = filter.Get();
-            ofn.lpstrFile = filePath;
-            ofn.nMaxFile = MAX_PATH;
-            ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
-            ofn.lpstrTitle = title.c_str();
-
-            if (GetOpenFileNameW(&ofn)) {
-                std::string utf8Path = GGPKExp::PathUtils::WideToUtf8(filePath);
-                if (!utf8Path.empty()) {
-                    m_GgpkPath = utf8Path;
-                }
-            }
-        }
-
-        ImGui::SameLine();
-
-        // Load button — async: submits to task runner, spinner renders while loading
-        const char* loadLabel = I18n::TrId("toolbar_load");
-        if (ImGui::Button(loadLabel, ImVec2(GGPKExp::ButtonWidth(loadLabel, 7.5f), 0.0f)) && !m_ggpkLoadPending) {
-            if (!m_GgpkPath.empty() && m_taskRunner) {
-                // No "game is running" gate: on patch day the files have to come out of the
-                // new build while the client is still up. The library reads without write
-                // access (and falls back to read-only when the game holds the files), so the
-                // open works; a write then fails with a precise message.
-                ResetLoadedState();
-                StartLoad();
-            }
-        }
-
-        // Unload button: adjacent to Load (no text between them)
-        if (m_isLoaded && m_Manager.IsOpen()) {
-            ImGui::SameLine();
-            const char* unloadLabel = I18n::TrId("toolbar_unload");
-            if (ImGui::Button(unloadLabel, ImVec2(GGPKExp::ButtonWidth(unloadLabel, 7.5f), 0.0f))) {
-                ResetLoadedState();
-            }
-        }
-
-        // 16px visual gap, then Bookmarks
-        if (m_Manager.IsOpen()) {
-            ImGui::SameLine();
-            ImGui::Dummy(ImVec2(16.0f, 0.0f));
-            ImGui::SameLine();
-            const std::string bookmarksLabel = std::string("\xef\x80\xae ") + I18n::TrId("toolbar_bookmarks");
-            if (ImGui::Button(bookmarksLabel.c_str())) {
-                if (m_bookmarkMgr) m_bookmarkMgr->Open();
-            }
-
-            // Sort button (FontAwesome sort icon, U+F0DC)
-            ImGui::SameLine();
-            if (ImGui::Button("\xef\x83\x9c", ImVec2(28.0f, 0.0f))) {
-                ImGui::OpenPopup("##GGPKSortPopup");
-            }
-            if (ImGui::IsItemHovered()) {
-                ImGui::SetTooltip("%s", I18n::Tr("toolbar_sort"));
-            }
-
-            if (ImGui::BeginPopup("##GGPKSortPopup")) {
-                GGPKExp::SortMode current = m_Tree.GetSortMode();
-                auto item = [&](const char* label, GGPKExp::SortMode mode) {
-                    if (ImGui::MenuItem(label, nullptr, current == mode)) {
-                        m_Tree.SetSortMode(mode);
-                        SaveSettings();
-                    }
-                };
-                item(I18n::TrId("sort_none"),            GGPKExp::SortMode::None);
-                item(I18n::TrId("sort_name"),            GGPKExp::SortMode::Name);
-                item(I18n::TrId("sort_size"),            GGPKExp::SortMode::Size);
-                item(I18n::TrId("sort_type"),            GGPKExp::SortMode::Type);
-                item(I18n::TrId("sort_bookmarks_first"), GGPKExp::SortMode::Bookmarks);
-                ImGui::EndPopup();
-            }
-        }
-
-        // A running extraction or Save As: its Cancel button (its progress bar is in the
-        // status bar). The job stops on its own thread; the button goes when it has.
-        if (m_extractDialog && m_extractDialog->IsExtractRunning()) {
-            ImGui::SameLine();
-            const char* cancelLabel = I18n::TrId("toolbar_cancel_extract");
-            if (ImGui::Button(cancelLabel, ImVec2(GGPKExp::ButtonWidth(cancelLabel, 7.5f), 0.0f)))
-                m_extractDialog->CancelExtract();
-        }
-        if (m_saveAsExporter && m_saveAsExporter->IsRunning()) {
-            ImGui::SameLine();
-            const char* cancelLabel = I18n::TrId("toolbar_cancel_save_as");
-            if (ImGui::Button(cancelLabel, ImVec2(GGPKExp::ButtonWidth(cancelLabel, 7.5f), 0.0f)))
-                m_saveAsExporter->Cancel();
-        }
-
-        // Status text (Loading / Error / Not loaded) — rendered after all buttons; it takes
-        // the next line when the rest of the row is too narrow for it (a translation is often
-        // longer than the English text).
-        const char* statusText = nullptr;
-        ImVec4 statusColor = ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled);
-        if (m_ggpkLoadPending) {
-            statusText = I18n::Tr("status_loading");
-            statusColor = ImVec4(1.0f, 0.85f, 0.0f, 1.0f);
-        } else if (!m_Manager.IsOpen() && !m_Manager.GetError().empty()) {
-            statusText = I18n::Tr("status_error");
-            statusColor = ImVec4(1.0f, 0.3f, 0.3f, 1.0f);
-        } else if (!m_Manager.IsOpen()) {
-            statusText = I18n::Tr("status_not_loaded");
-        }
-        ImGui::SameLine();
-        if (statusText) {
-            if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(statusText).x)
-                ImGui::NewLine();
-            ImGui::TextColored(statusColor, "%s", statusText);
-        }
-    }
-
-    // ====================================================================
-    // Navigation bar row (back/forward + breadcrumb)
-    // ====================================================================
-    if (m_Manager.IsOpen()) {
-        m_NavBar.Render();
-    }
-    ImGui::Separator();
-
-    // ====================================================================
-    // Main content area: Tree (left) | Content (right)
-    // ====================================================================
-    {
-        float availWidth = ImGui::GetContentRegionAvail().x;
-        // Reserve space for: status bar (frame + spacing) + extra padding
-        float statusBarH = ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().ItemSpacing.y + 4.0f;
-        float resultsH = m_ResultsPanel.GetHeight();
-        float availHeight = ImGui::GetContentRegionAvail().y - statusBarH - resultsH;
-
-        float leftWidth = availWidth * m_SplitterRatio;
-        float splitterWidth = 4.0f;
-        float rightWidth = availWidth - leftWidth - splitterWidth;
-
-        // Clamp
-        if (leftWidth < 100.0f) leftWidth = 100.0f;
-        if (rightWidth < 100.0f) {
-            rightWidth = 100.0f;
-            leftWidth = availWidth - rightWidth - splitterWidth;
-        }
-
-        // ------ Left panel: Tree ------
-        ImGui::BeginChild("##LeftPane", ImVec2(leftWidth, availHeight), ImGuiChildFlags_None);
-        m_TreePanel.Render(leftWidth);
-        ImGui::EndChild();
-
-        ImGui::SameLine(0.0f, 0.0f);
-
-        // ------ Splitter (draggable) ------
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.5f, 0.5f, 0.6f, 1.0f));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.6f, 0.6f, 0.7f, 1.0f));
-        ImGui::Button("##Splitter", ImVec2(splitterWidth, availHeight));
-        ImGui::PopStyleColor(3);
-
-        if (ImGui::IsItemActive()) {
-            float delta = ImGui::GetIO().MouseDelta.x;
-            leftWidth += delta;
-            // Clamp to reasonable bounds
-            float minLeft = 100.0f;
-            float maxLeft = availWidth - splitterWidth - 100.0f;
-            if (leftWidth < minLeft) leftWidth = minLeft;
-            if (leftWidth > maxLeft) leftWidth = maxLeft;
-            m_SplitterRatio = leftWidth / availWidth;
-        }
-
-        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
-            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
-        }
-
-        ImGui::SameLine(0.0f, 0.0f);
-
-        // ------ Right panel: ContentPanel ------
-        ImGui::BeginChild("##RightPane", ImVec2(rightWidth, availHeight), ImGuiChildFlags_Borders);
-
-        if (m_Manager.IsOpen()) {
-            m_ContentPanel.Render();
-
-            // Consume navigation request from ContentPanel (DatViewer foreign keys + TextViewer hyperlinks)
-            if (!m_ContentPanel.pendingNavigatePath.empty()) {
-                std::string navPath = m_ContentPanel.pendingNavigatePath;
-                int navRow = m_ContentPanel.pendingNavigateRow;
-                m_ContentPanel.pendingNavigatePath.clear();
-                m_ContentPanel.pendingNavigateRow = -1;
-
-                std::string foundPath;
-
-                if (navPath.find('/') != std::string::npos) {
-                    // Full path (TextViewer hyperlinks): expand parent dirs first, then search
-                    m_Tree.ExpandTo(navPath);
-
-                    // Try exact case match (O(1) hash lookup)
-                    uint32_t idx = m_Tree.FindByPath(navPath);
-                    if (idx != UINT32_MAX) {
-                        foundPath = navPath;
-                    }
-
-                    // Case-insensitive fallback in now-expanded flat list
-                    if (foundPath.empty()) {
-                        const auto& flatList = m_Tree.GetFlatList();
-                        for (const auto& entry : flatList) {
-                            if (!entry.isDirectory && _stricmp(entry.fullPath.c_str(), navPath.c_str()) == 0) {
-                                foundPath = entry.fullPath;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    // Filename only (DatViewer foreign keys)
-                    const auto& flatList = m_Tree.GetFlatList();
-                    for (const auto& entry : flatList) {
-                        if (!entry.isDirectory && _stricmp(entry.name.c_str(), navPath.c_str()) == 0) {
-                            foundPath = entry.fullPath;
-                            break;
-                        }
-                    }
-                }
-
-                if (!foundPath.empty()) {
-                    NavigateToPath(foundPath);
-                    if (navRow >= 0) {
-                        m_ContentPanel.ScrollToRow(navRow);
-                    }
-                } else {
-                    m_ContentPanel.navNotFoundPath = navPath;
-                }
-            }
-        } else {
-            float winW = ImGui::GetContentRegionAvail().x;
-            float winH = ImGui::GetContentRegionAvail().y;
-
-            // Show error message if the last open attempt failed (Task 21)
-            const auto& openError = m_Manager.GetError();
-            if (!openError.empty()) {
-                float centerY = winH * 0.4f;
-                ImGui::SetCursorPos(ImVec2(10.0f, centerY));
-                ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", I18n::Tr("open_failed"));
-                ImGui::SetCursorPosX(10.0f);
-                ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "%s", openError.c_str());
-                ImGui::Spacing();
-                ImGui::SetCursorPosX(10.0f);
-                ImGui::TextDisabled("%s", I18n::Tr("open_failed_hint"));
-            } else {
-                const char* msg = I18n::Tr("open_hint");
-                ImVec2 textSize = ImGui::CalcTextSize(msg);
-                ImGui::SetCursorPos(ImVec2((winW - textSize.x) * 0.5f, (winH - textSize.y) * 0.5f));
-                ImGui::TextDisabled("%s", msg);
-            }
-        }
-
-        ImGui::EndChild();
-    }
-
-    // ====================================================================
-    // UI settings debounced save: poll viewers for changes, flush after
-    // kSaveDebounceMs of quiet time. Must run AFTER ContentPanel::Render
-    // (above) so a speed slider edit made this frame is captured this frame
-    // — otherwise a tab-away or shutdown right after the edit would save the
-    // previous frame's stale value.
-    // ====================================================================
-    if (m_ContentPanel.ConsumeUiSettingsDirty()) {
-        // Note: m_uiSettings.playbackSpeed is already kept up-to-date via the
-        // pointer mechanism — AnimationSidePanel's combo writes through
-        // *m_playbackSpeed which points at m_uiSettings.playbackSpeed directly
-        // (see SetPlaybackSpeedPtr wiring); nothing to copy back here.
-        m_uiSettingsDirtyTickMs = GetTickCount();
-        // Defensive: if OnEnable somehow didn't run but the user managed to
-        // interact, commit to managing ui.json from now on.
-        m_uiSettingsLoaded = true;
-    }
-    if (m_uiSettingsLoaded && m_uiSettingsDirtyTickMs != 0) {
-        const uint32_t now = GetTickCount();
-        if (now - m_uiSettingsDirtyTickMs >= kSaveDebounceMs) {
-            GGPKExp::SaveUiSettings(DirectoryPath(), m_uiSettings);
-            m_uiSettingsDirtyTickMs = 0;
-        }
-    }
-
-    // ====================================================================
-    // Search results (bottom panel)
-    // ====================================================================
-    m_ResultsPanel.Render();
-
-    // ====================================================================
-    // Search dialog (modal, renders on top)
-    // ====================================================================
-    m_SearchDialog.Render();
-
-    // ====================================================================
-    // Status bar
-    // ====================================================================
-    GGPKExp::RenderStatusBar(m_StatusBar);
-
-    // ====================================================================
-    // Handle context menu action flags
-    // ====================================================================
-    HandleContextMenuActions();
-
-    if (m_bookmarkMgr) {
-        std::string bmNavTarget = m_bookmarkMgr->Render(m_Tree);
-        if (!bmNavTarget.empty()) {
-            NavigateToPath(bmNavTarget);
-        }
-    }
-
-    // ====================================================================
-    // Extract Options modal
-    // ====================================================================
-    if (m_extractDialog) {
-        m_extractDialog->RenderExtractOptions();
-    }
-    if (m_saveAsExporter) {
-        m_saveAsExporter->UpdateProgress();
-    }
-
-    // ====================================================================
-    // Quick Jump popup (Ctrl+P)
-    // ====================================================================
-    if (m_quickJump) {
-        m_quickJump->Render();
-    }
-
-    // ====================================================================
-    // Auto-flush: if any writes are pending, start async save with spinner.
-    // Never while a job runs (a replace job writes, the others read): the
-    // flush waits until they ended, and the spinner keeps new ones from starting.
-    // ====================================================================
-    if (!m_savePending && m_Manager.HasPendingWrites() && !AnyJobRunning()) {
-        m_savePending = true;
+    // Files written into the archive's buffer go to disk as soon as no job runs any more (a
+    // replace writes, the others read what is being rewritten).
+    if (m_Manager.HasPendingWrites() && m_flush.ShouldStart(true, m_Manager.WriteCount(), AnyJobRunning())) {
+        m_flush.Started(m_Manager.WriteCount());
         m_saveFuture = std::async(std::launch::async, [this]() -> std::string {
             std::string error;
             try {
@@ -998,130 +470,549 @@ void GGPKExplorer::RenderMainContent() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// DrawSettings
-// ---------------------------------------------------------------------------
+void GGPKExplorer::TakeSaveResult(std::string error) {
+    if (!error.empty()) {
+        PluginLog(ctx(), "Error", "GGPKExplorer: saving the replaced files failed: %s", error.c_str());
+        m_requests.AskAgain();   // a waiting Unload would lose them now
+        m_StatusBar.ClearMessage();   // "Saved: ..." is not true yet (RenderSaveFailure says why)
+    }
+    m_flush.Finished(std::move(error));
+}
+
+void GGPKExplorer::NavigateTo(const std::string& path, int line, int row, GGPKExp::NavHistory::Step step) {
+    GGPKExp::ShellRequest request;
+    request.path = path;
+    request.line = line;
+    request.row = row;
+    request.step = step;
+    m_requests.Post(std::move(request));
+}
+
+// A link in the shown file: through the index and not the rows of the tree, which hold only the
+// folders that are open.
+void GGPKExplorer::FollowLink(const std::string& link, int row) {
+    for (const std::string& candidate : GGPKExp::LinkCandidates(link, m_ContentPanel.ShownPath())) {
+        if (void* node = m_Manager.FindNodeByPath(candidate)) {
+            NavigateTo(GGPKExp::GGPKManager::GetFilePath(node), -1, row);
+            return;
+        }
+    }
+    m_ContentPanel.ShowLinkNotFound(link);
+    m_StatusBar.Fail({ I18n::Key("status_not_found"), { { "path", link } } });
+}
+
+GGPKExp::UnsavedWork GGPKExplorer::Unsaved() const {
+    return { m_ContentPanel.HasUnsavedEdits(), !m_flush.Error().empty() && m_Manager.HasPendingWrites() };
+}
+
+// Runs the pending request unless the user has to answer first (RenderQuestion). False when the
+// archive closes now: nothing of the page can be drawn. Called where no ImGui scope is open.
+bool GGPKExplorer::RunRequest() {
+    using Kind = GGPKExp::ShellRequest::Kind;
+    const GGPKExp::ShellRequest* pending = m_requests.Pending();
+    if (!pending) return true;
+    const GGPKExp::UnsavedWork unsaved = Unsaved();
+    if (m_requests.Asking(unsaved, m_ContentPanel.ShownPath())) return true;
+
+    // The archive closes once its jobs have stopped and what they wrote is on disk: TickJobs saves
+    // it on the next frames, and a save that fails becomes a question.
+    if (pending->kind != Kind::Open) {
+        m_ContentSearcher.Cancel();
+        m_extractDialog->CancelExtract();
+        m_saveAsExporter->Cancel();
+        m_ContentPanel.CancelDatReferenceScan();
+        // These two only walk the tree, so a save does not wait for them (AnyJobRunning).
+        m_FileSearcher.Cancel();
+        m_quickJump->Cancel();
+        if (AnyJobRunning() || m_FileSearcher.IsRunning() || m_quickJump->IsSearching()
+            || (m_Manager.HasPendingWrites() && m_flush.Error().empty())) return true;
+    }
+
+    const auto request = m_requests.Next(unsaved, m_ContentPanel.ShownPath());
+    if (!request) return true;
+    switch (request->kind) {
+    case Kind::Open:
+        Show(*request);
+        return true;
+    case Kind::Reload:
+        m_GgpkPath = m_Manager.GetOpenedPath();
+        CloseArchive(true);
+        return false;
+    case Kind::Load:
+        CloseArchive(true);
+        return false;
+    case Kind::Unload:
+        CloseArchive(false);
+        return false;
+    }
+    return true;
+}
+
+void GGPKExplorer::Show(const GGPKExp::ShellRequest& request) {
+    if (request.reveal) m_Tree.ExpandTo(request.path);
+    const uint32_t row = m_Tree.FindByPath(request.path);
+    if (row == UINT32_MAX) {
+        m_StatusBar.Fail({ I18n::Key("status_not_found"), { { "path", request.path } } });
+        return;
+    }
+    const GGPKExp::TreeEntry entry = m_Tree.GetFlatList()[row];
+    if (request.reveal) {
+        m_TreePanel.SetSelectedPath(entry.fullPath);
+        m_TreePanel.RevealSelected();
+    }
+    m_SelectedFilePath = entry.fullPath;
+    m_SelectedIsDirectory = entry.isDirectory;
+    m_StatusBar.selectedName = entry.name;
+    m_StatusBar.selectedSize = entry.fileSize;
+    m_NavBar.Arrive(entry.fullPath, request.step);
+
+    if (entry.isDirectory) {
+        m_ContentPanel.Clear();
+        m_shownFileChanged = false;
+        return;
+    }
+    // A jump inside the file that is open already only scrolls.
+    if (entry.fullPath != m_ContentPanel.ShownPath() || m_ContentPanel.LoadFailed()) {
+        m_ContentPanel.LoadFile(entry.fullPath, entry.name, entry.fileSize, entry.type, entry.nodePtr);
+        m_shownFileChanged = false;
+    }
+    if (request.line >= 0) m_ContentPanel.ScrollToLine(request.line);
+    if (request.row >= 0) m_ContentPanel.ScrollToRow(request.row);
+}
+
+void GGPKExplorer::FilesWritten(const std::vector<std::pair<std::string, int64_t>>& files) {
+    for (const auto& [path, size] : files) m_Tree.SetFileSize(path, size);
+    m_StatusBar.totalSize = m_Tree.GetTotalSize();
+    for (const auto& [path, size] : files) {
+        if (path == m_SelectedFilePath) m_StatusBar.selectedSize = size;
+        if (path != m_ContentPanel.ShownPath()) continue;
+        // Edits of the version before stay until the user has decided (RenderQuestion).
+        if (m_ContentPanel.HasUnsavedEdits()) m_shownFileChanged = true;
+        else m_ContentPanel.ReloadShown();
+    }
+}
+
+// A question above the content, answered when the user likes: the program's overlays allow no modal
+// window, and a popup would be gone with a click beside it.
+void GGPKExplorer::RenderQuestion() {
+    const GGPKExp::UnsavedWork unsaved = Unsaved();
+    if (m_shownFileChanged && !unsaved.openFile) {   // the edits were taken back one by one
+        m_shownFileChanged = false;
+        m_ContentPanel.ReloadShown();
+    }
+    const bool asking = m_requests.Asking(unsaved, m_ContentPanel.ShownPath());
+    if (!asking && !m_shownFileChanged) return;
+
+    const auto line = [](const std::string& text) {
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.3f, 1.0f), "%s", text.c_str());
+        ImGui::PopTextWrapPos();
+    };
+    const auto button = [](const char* label) {
+        const float width = GGPKExp::ButtonWidth(label, 7.0f);
+        const float next = ImGui::GetItemRectMax().x + ImGui::GetStyle().ItemSpacing.x + width;
+        if (next <= ImGui::GetWindowPos().x + ImGui::GetWindowSize().x - ImGui::GetStyle().WindowPadding.x)
+            ImGui::SameLine();
+        return ImGui::Button(label, ImVec2(width, 0.0f));
+    };
+    const auto first = [](const char* label) {
+        return ImGui::Button(label, ImVec2(GGPKExp::ButtonWidth(label, 7.0f), 0.0f));
+    };
+
+    if (m_shownFileChanged) {
+        // Saving now would write the old version over the new one: decided before anything else.
+        line(I18n::TrF("changed_in_archive", { { "name", m_StatusBar.selectedName } }));
+        if (first(I18n::TrId("changed_reload"))) {
+            m_shownFileChanged = false;
+            m_ContentPanel.ReloadShown();
+        }
+        if (button(I18n::TrId("changed_keep"))) m_shownFileChanged = false;
+    } else if (unsaved.openFile) {
+        line(I18n::TrF("unsaved_body", { { "name", m_StatusBar.selectedName } }));
+        if (m_ContentPanel.TextSaveRefused())
+            line(I18n::TrF("unsaved_keep_steps", { { "button", I18n::Tr("unsaved_keep") } }));
+        if (unsaved.archive && m_requests.Pending()->kind != GGPKExp::ShellRequest::Kind::Open)
+            line(I18n::TrF("flush_failed", { { "reason", m_flush.Error() } }));
+        // Saved, the request goes on (an import that is only previewed is dropped with it).
+        if (first(I18n::TrId("unsaved_save")) && m_ContentPanel.SaveEdits() && m_ContentPanel.HasUnsavedEdits())
+            m_requests.Discard();
+        if (button(I18n::TrId("unsaved_discard"))) m_requests.Discard();
+        if (button(I18n::TrId("unsaved_keep"))) {
+            m_requests.Keep();
+            m_TreePanel.SetSelectedPath(m_SelectedFilePath);   // back to what is shown
+        }
+    } else {
+        // RenderSaveFailure says why the files are not on disk, and offers another try.
+        line(I18n::Tr("flush_question"));
+        if (first(I18n::TrId("unsaved_discard"))) m_requests.Discard();
+        if (button(I18n::TrId("common_cancel"))) m_requests.Keep();
+    }
+    ImGui::Separator();
+}
+
+// Every frame, also while the tab or the menu is hidden: the jobs go on, nothing is drawn.
+void GGPKExplorer::DrawUI() {
+    if (HostCompatible()) TickJobs();
+}
+
+void GGPKExplorer::RenderMainContent() {
+    if (!HostCompatible()) return;
+    if (ctx()->ImGuiContext)
+        ImGui::SetCurrentContext(static_cast<ImGuiContext*>(ctx()->ImGuiContext));
+
+    // Without the FontAwesome 6 icons in the host's fonts the DAT viewer labels its buttons with
+    // text. Probed here and not in OnEnable, because the atlas is built by now, and again after the
+    // host rebuilt it (a language change: every ImFont is new then, with a new FontId).
+    ImGuiIO& atlasIo = ImGui::GetIO();
+    const unsigned int atlasFontId = atlasIo.Fonts->Fonts.Size > 0 ? atlasIo.Fonts->Fonts[0]->FontId : 0u;
+    if (m_fa6Checked && (m_fa6Atlas != atlasIo.Fonts || m_fa6AtlasFontId != atlasFontId))
+        m_fa6Checked = false;
+    if (!m_fa6Checked) {
+        m_fa6Checked = true;
+        m_fa6Atlas = atlasIo.Fonts;
+        m_fa6AtlasFontId = atlasFontId;
+        ImGuiIO& io = ImGui::GetIO();
+        m_fa6Available = false;
+
+        // ICON_FA_PEN. Any font may have it: the host merges the icons into its first font, and the
+        // last one is the separate monospace font without them.
+        const ImWchar fa6Probe = static_cast<ImWchar>(0xf304);
+        for (ImFont* f : io.Fonts->Fonts) {
+            if (f && f->IsGlyphInFont(fa6Probe)) {
+                m_fa6Available = true;
+                break;
+            }
+        }
+
+        if (!m_fa6Available) {
+            PluginLog(ctx(), "GGPKExplorer",
+                "[warn] FontAwesome6 glyphs not in any loaded font - icons will fall back to text labels");
+        }
+        m_ContentPanel.SetFA6Available(m_fa6Available);
+    }
+
+    PollDatSchema();
+
+    // The archive is being opened or closed: m_Manager is not ours until that is done.
+    const auto archiveBusy = [this]() {
+        DrawBusyOverlay(I18n::Tr(m_archiveOpens ? I18n::Key("status_loading") : I18n::Key("status_unloading")));
+    };
+    if (m_archiveTask.valid()) {
+        if (m_archiveTask.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            archiveBusy();
+            return;
+        }
+        FinishArchiveTask(m_archiveTask.get());
+    }
+
+    TickJobs();
+    if (m_flush.Running()) {   // nothing may read or write the archive meanwhile
+        DrawBusyOverlay(I18n::Tr("status_saving"));
+        return;
+    }
+
+    m_shortcuts->ProcessInput(m_ContentPanel.EditorFocused(), m_SearchDialog.HadFocus());
+    // Asked for in the frame before (a search result, a link, a hotkey), before anything is drawn.
+    if (!RunRequest()) {
+        archiveBusy();
+        return;
+    }
+
+    RenderToolbar();
+    RenderSaveFailure();
+    if (m_Manager.IsOpen()) m_NavBar.Render();
+    ImGui::Separator();
+
+    const float em = ImGui::GetFontSize();
+    const float spacing = ImGui::GetStyle().ItemSpacing.y;
+    const float statusBarH = ImGui::GetFrameHeightWithSpacing() + spacing * 2.0f;
+    const GGPKExp::PaneHeights heights =
+        GGPKExp::SharePage(ImGui::GetContentRegionAvail().y, statusBarH, m_ResultsPanel.GetHeight(),
+                           GGPKExp::SearchResultsPanel::HeaderHeight(), ImGui::GetTextLineHeightWithSpacing() * 6.0f);
+    {
+        const float availWidth = ImGui::GetContentRegionAvail().x;
+        const float splitterWidth = 4.0f;
+        const float minPane = em * 6.0f;
+        const float leftWidth = GGPKExp::TreeWidth(availWidth, splitterWidth, m_SplitterRatio, minPane);
+        const float rightWidth = (std::max)(availWidth - leftWidth - splitterWidth, 1.0f);
+
+        ImGui::BeginChild("##LeftPane", ImVec2(leftWidth, heights.panes), ImGuiChildFlags_None);
+        m_TreePanel.Render(leftWidth);
+        ImGui::EndChild();
+
+        // A click in the tree, before the content is drawn.
+        if (!RunRequest()) {
+            archiveBusy();
+            return;
+        }
+
+        ImGui::SameLine(0.0f, 0.0f);
+
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.3f, 0.3f, 0.3f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.5f, 0.5f, 0.6f, 1.0f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.6f, 0.6f, 0.7f, 1.0f));
+        ImGui::Button("##Splitter", ImVec2(splitterWidth, heights.panes));
+        ImGui::PopStyleColor(3);
+
+        if (ImGui::IsItemActive() && availWidth > 1.0f) {
+            const float dragged = (leftWidth + ImGui::GetIO().MouseDelta.x) / availWidth;
+            m_SplitterRatio = GGPKExp::TreeWidth(availWidth, splitterWidth, dragged, minPane) / availWidth;
+        }
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive()) {
+            ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        }
+
+        ImGui::SameLine(0.0f, 0.0f);
+
+        ImGui::BeginChild("##RightPane", ImVec2(rightWidth, heights.panes), ImGuiChildFlags_Borders);
+        RenderContent();
+        ImGui::EndChild();
+    }
+
+    // The viewers write through their pointers into m_uiSettings: saved once nothing has changed for
+    // kSaveDebounceMs. After the content was drawn, so that an edit made in this frame counts.
+    if (m_ContentPanel.ConsumeUiSettingsDirty()) m_uiSettingsDirtyTickMs = GetTickCount();
+    if (m_uiSettingsDirtyTickMs != 0 && GetTickCount() - m_uiSettingsDirtyTickMs >= kSaveDebounceMs) {
+        m_uiSettingsFile->Save(GGPKExp::UiSettingsToJson(m_uiSettings));
+        m_uiSettingsDirtyTickMs = 0;
+    }
+
+    m_ResultsPanel.Render(heights.results);
+    std::vector<GGPKExp::JobProgress> jobs;
+    if (auto job = m_extractDialog->Progress()) jobs.push_back(std::move(*job));
+    if (auto job = m_saveAsExporter->Progress()) jobs.push_back(std::move(*job));
+    if (auto job = m_SearchDialog.ReplaceProgress()) jobs.push_back(std::move(*job));
+    GGPKExp::RenderStatusBar(m_StatusBar, jobs);
+
+    HandleContextMenuActions();
+
+    m_SearchDialog.Render();
+    const std::string bookmark = m_bookmarkMgr->Render(m_Tree);
+    if (!bookmark.empty()) NavigateTo(bookmark);
+    m_extractDialog->RenderExtractOptions();
+    m_quickJump->Render();
+}
+
+// The next item of a row of buttons: beside the last one, or on a new line when the page is too
+// narrow for it (a large font, a long translation).
+static void NextInRow(float width, float gap = -1.0f) {
+    ImGui::SameLine(0.0f, gap);
+    if (ImGui::GetContentRegionAvail().x < width) ImGui::NewLine();
+}
+
+void GGPKExplorer::RenderToolbar() {
+    const float em = ImGui::GetFontSize();
+
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(I18n::Tr("toolbar_path"));
+    ImGui::SameLine();
+
+    const float inputW = std::clamp(ImGui::GetContentRegionAvail().x * 0.5f, em * 9.0f, em * 62.0f);
+    char pathBuf[1024];
+    std::snprintf(pathBuf, sizeof(pathBuf), "%s", m_GgpkPath.c_str());
+    ImGui::SetNextItemWidth(inputW);
+    if (ImGui::InputText("##GgpkPath", pathBuf, sizeof(pathBuf))) {
+        m_GgpkPath = pathBuf;
+    }
+
+    const float browseW = GGPKExp::ButtonWidth("...", 2.0f);
+    NextInRow(browseW);
+    if (ImGui::Button("...", ImVec2(browseW, 0.0f))) {
+        GGPKExp::FileDialogRequest request;
+        request.title = GGPKExp::Wide(I18n::Tr("dialog_select_game_file"));
+        request.filters = { GGPKExp::DialogFilter(I18n::Tr("dialog_filter_game_files"), L"*.ggpk;_.index.bin"),
+                            GGPKExp::DialogFilter(I18n::Tr("dialog_filter_ggpk_files"), L"*.ggpk"),
+                            GGPKExp::DialogFilter(I18n::Tr("dialog_filter_index_files"), L"_.index.bin"),
+                            GGPKExp::DialogFilter(I18n::Tr("dialog_filter_all_files"), L"*.*") };
+        GGPKExp::FileDialogs::Shared().Show(std::move(request), [this](const std::wstring& path) {
+            m_GgpkPath = GGPKExp::PathUtils::WideToUtf8(path);
+        });
+    }
+
+    using Kind = GGPKExp::ShellRequest::Kind;
+    const auto button = [](const char* label, float gap = -1.0f, float minEm = 7.5f) {
+        const float width = GGPKExp::ButtonWidth(label, minEm);
+        NextInRow(width, gap);
+        return ImGui::Button(label, ImVec2(width, 0.0f));
+    };
+    // No "game is running" gate: on patch day the files have to come out of the new build while
+    // the client is still up. The library reads without write access (and falls back to read-only
+    // when the game holds the files), so the open works; a write then fails with its reason.
+    if (button(I18n::TrId("toolbar_load")) && !m_GgpkPath.empty())
+        m_requests.Post(GGPKExp::ShellRequest::Archive(Kind::Load));
+
+    if (!m_Manager.IsOpen()) {
+        const bool failed = !m_openError.empty();
+        const char* text = failed ? I18n::Tr("status_error") : I18n::Tr("status_not_loaded");
+        NextInRow(ImGui::CalcTextSize(text).x);
+        ImGui::TextColored(failed ? ImVec4(1.0f, 0.3f, 0.3f, 1.0f) : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled),
+                           "%s", text);
+        return;
+    }
+
+    if (button(I18n::TrId("toolbar_unload"))) m_requests.Post(GGPKExp::ShellRequest::Archive(Kind::Unload));
+
+    const std::string bookmarksLabel = std::string("\xef\x80\xae ") + I18n::TrId("toolbar_bookmarks");
+    if (button(bookmarksLabel.c_str(), em, 0.0f)) m_bookmarkMgr->Open();
+
+    // The sort icon, U+F0DC
+    if (button("\xef\x83\x9c", -1.0f, 1.75f)) ImGui::OpenPopup("##GGPKSortPopup");
+    if (ImGui::IsItemHovered()) {
+        ImGui::SetTooltip("%s", I18n::Tr("toolbar_sort"));
+    }
+    if (ImGui::BeginPopup("##GGPKSortPopup")) {
+        GGPKExp::SortMode current = m_Tree.GetSortMode();
+        auto item = [&](const char* label, GGPKExp::SortMode mode) {
+            if (ImGui::MenuItem(label, nullptr, current == mode)) {
+                m_Tree.SetSortMode(mode);
+                SaveSettings();
+            }
+        };
+        item(I18n::TrId("sort_none"),            GGPKExp::SortMode::None);
+        item(I18n::TrId("sort_name"),            GGPKExp::SortMode::Name);
+        item(I18n::TrId("sort_size"),            GGPKExp::SortMode::Size);
+        item(I18n::TrId("sort_type"),            GGPKExp::SortMode::Type);
+        item(I18n::TrId("sort_bookmarks_first"), GGPKExp::SortMode::Bookmarks);
+        ImGui::EndPopup();
+    }
+
+    // A running extraction or Save As: its Cancel button (its progress bar is in the
+    // status bar). The job stops on its own thread; the button goes when it has.
+    if (m_extractDialog->IsExtractRunning() && button(I18n::TrId("toolbar_cancel_extract")))
+        m_extractDialog->CancelExtract();
+    if (m_saveAsExporter->IsRunning() && button(I18n::TrId("toolbar_cancel_save_as")))
+        m_saveAsExporter->Cancel();
+}
+
+// Written files that are not on disk: why, and another try. They are saved again by themselves
+// only when another file is written.
+void GGPKExplorer::RenderSaveFailure() {
+    if (m_flush.Error().empty() || !m_Manager.HasPendingWrites()) return;
+    const char* again = I18n::TrId("flush_retry");
+    if (ImGui::Button(again, ImVec2(GGPKExp::ButtonWidth(again, 7.5f), 0.0f))) m_flush.Retry();
+    ImGui::SameLine();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextColored(ImVec4(1.0f, 0.4f, 0.4f, 1.0f), "%s",
+                       I18n::TrF("flush_failed", { { "reason", m_flush.Error() } }).c_str());
+    ImGui::PopTextWrapPos();
+}
+
+void GGPKExplorer::RenderContent() {
+    if (m_Manager.IsOpen()) {
+        RenderQuestion();
+        m_ContentPanel.Render();
+
+        // A link of the file: a table's row reference, a path in a text
+        if (!m_ContentPanel.pendingNavigatePath.empty()) {
+            const std::string link = std::exchange(m_ContentPanel.pendingNavigatePath, std::string());
+            FollowLink(link, std::exchange(m_ContentPanel.pendingNavigateRow, -1));
+        }
+        return;
+    }
+
+    ImGui::PushTextWrapPos(0.0f);
+    if (!m_openError.empty()) {
+        ImGui::SetCursorPosY(ImGui::GetContentRegionAvail().y * 0.4f);
+        ImGui::TextColored(ImVec4(1.0f, 0.3f, 0.3f, 1.0f), "%s", I18n::Tr("open_failed"));
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "%s", m_openError.c_str());
+        ImGui::Spacing();
+        ImGui::TextDisabled("%s", I18n::Tr("open_failed_hint"));
+    } else {
+        const char* msg = I18n::Tr("open_hint");
+        const ImVec2 room = ImGui::GetContentRegionAvail();
+        const ImVec2 textSize = ImGui::CalcTextSize(msg);
+        if (textSize.x < room.x) ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (room.x - textSize.x) * 0.5f);
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (room.y - textSize.y) * 0.5f);
+        ImGui::TextDisabled("%s", msg);
+    }
+    ImGui::PopTextWrapPos();
+}
 
 void GGPKExplorer::DrawSettings() {
-    // Render the full GGPK Explorer UI directly in the plugin tab
+    // The whole explorer lives in the plugin's settings tab.
     RenderMainContent();
 }
 
-// ---------------------------------------------------------------------------
-// SaveSettings
-// ---------------------------------------------------------------------------
-
-void GGPKExplorer::SaveSettings() {
-    fs::path configDir = DirectoryPath() / "config";
-    if (!fs::exists(configDir)) fs::create_directories(configDir);
-
-    // Phase 7 / T23 — query current panel width from DatViewer (via ContentPanel)
-    // before serialising. If DatViewer was never created this session, the cached
-    // value (= last-loaded or default 400) is returned.
-    SetDatEditorPanelWidth(m_ContentPanel.GetDatEditorPanelWidth());
-
+nlohmann::json GGPKExplorer::CurrentSettings() const {
     json j;
     j["splitterRatio"] = m_SplitterRatio;
     j["sortMode"] = static_cast<int>(m_Tree.GetSortMode());
     j["ggpkPath"] = m_GgpkPath;
-    j["datEditorPanelWidth"] = m_datEditorPanelWidth;
+    j["datEditorPanelWidth"] = m_ContentPanel.GetDatEditorPanelWidth();
 
-    // Save bookmarks
-    json bm = json::array();
-    for (const auto& entry : m_Tree.GetBookmarks()) {
-        json obj;
-        obj["path"] = entry.path;
-        obj["icon"] = entry.iconIndex;
-        bm.push_back(obj);
-    }
-    j["bookmarks"] = bm;
+    json bookmarks = json::array();
+    for (const auto& entry : m_Tree.GetBookmarks())
+        bookmarks.push_back({ { "path", entry.path }, { "icon", entry.iconIndex } });
+    j["bookmarks"] = std::move(bookmarks);
 
-    // Save search dialog state
     json searchState;
     m_SearchDialog.SaveState(searchState);
-    j["search"] = searchState;
-
-    std::ofstream file{ configDir / "settings.json" };
-    if (file.is_open()) {
-        file << j.dump(2);
-    }
-
-    // Also persist UI settings (panel state + playback speed). These live in
-    // a separate file (ui.json) managed by GGPKExplorerSettings.
-    //
-    // Only write if we've actually loaded (or had the user modify) these
-    // settings this session. Without this guard, a disabled-but-loaded
-    // plugin — whose OnEnable never ran — would happily overwrite a valid
-    // ui.json with default-constructed values when PluginManager::SaveAll
-    // calls SaveSettings().
-    if (m_uiSettingsLoaded) {
-        GGPKExp::SaveUiSettings(DirectoryPath(), m_uiSettings);
-        m_uiSettingsDirtyTickMs = 0;
-    }
+    j["search"] = std::move(searchState);
+    return j;
 }
 
-// ---------------------------------------------------------------------------
-// LoadSettings
-// ---------------------------------------------------------------------------
+// The host calls this every minute, and the sort menu: an unchanged file is not written.
+void GGPKExplorer::SaveSettings() {
+    if (!m_settingsFile) return;   // never enabled
+    const json settings = CurrentSettings();
+    if (m_settingsFile->WorthAnotherLoad(settings)) {
+        LoadSettings();            // another program held the file at the start
+        return;
+    }
+    if (!m_settingsFile->Save(settings))
+        PluginLog(ctx(), "Error", "GGPKExplorer: could not write %s", m_settingsFile->Path().filename().string().c_str());
+    if (m_uiSettingsFile->Save(GGPKExp::UiSettingsToJson(m_uiSettings))) m_uiSettingsDirtyTickMs = 0;
+}
 
 void GGPKExplorer::LoadSettings() {
-    fs::path settingsPath = DirectoryPath() / "config" / "settings.json";
+    using Read = GGPKExp::SettingsFile::Read;
+    const auto load = [this](std::unique_ptr<GGPKExp::SettingsFile>& file, const wchar_t* name, json& read) {
+        file = std::make_unique<GGPKExp::SettingsFile>(DirectoryPath() / "config" / name);
+        const Read outcome = file->Load(read);
+        const std::string shown = file->Path().filename().string();
+        if (outcome == Read::Corrupt)
+            PluginLog(ctx(), "Warning", "GGPKExplorer: config/%s is damaged; it is kept as config/%s.corrupt, the defaults are used",
+                      shown.c_str(), shown.c_str());
+        else if (outcome == Read::Unreadable)
+            PluginLog(ctx(), "Warning", "GGPKExplorer: config/%s could not be opened; it is left as it is and read again later",
+                      shown.c_str());
+        return outcome == Read::Loaded;
+    };
 
-    if (fs::exists(settingsPath)) {
-        std::ifstream file{ settingsPath };
-        if (file.is_open()) {
-            try {
-                json j = json::parse(file);
+    json read;
+    if (load(m_settingsFile, L"settings.json", read)) ReadSettings(read);
+    m_settingsFile->HoldWhile(CurrentSettings());
 
-                if (j.contains("splitterRatio")) m_SplitterRatio = j["splitterRatio"].get<float>();
-                if (j.contains("ggpkPath") && j["ggpkPath"].is_string())
-                    m_GgpkPath = j["ggpkPath"].get<std::string>();
-
-                // Phase 7 / T23 — restore DatViewer editor panel width.
-                // Clamped to [kMinWidth, kMaxWidth] by SetDatEditorPanelWidth.
-                if (j.contains("datEditorPanelWidth") && j["datEditorPanelWidth"].is_number()) {
-                    SetDatEditorPanelWidth(j["datEditorPanelWidth"].get<float>());
-                }
-
-                if (j.contains("sortMode")) {
-                    int sm = j["sortMode"].get<int>();
-                    if (sm >= 0 && sm <= 4)
-                        m_Tree.SetSortMode(static_cast<GGPKExp::SortMode>(sm));
-                }
-
-                if (j.contains("bookmarks") && j["bookmarks"].is_array()) {
-                    std::vector<GGPKExp::BookmarkEntry> bookmarks;
-                    for (const auto& b : j["bookmarks"]) {
-                        if (b.is_object() && b.contains("path") && b["path"].is_string()) {
-                            GGPKExp::BookmarkEntry entry;
-                            entry.path = b["path"].get<std::string>();
-                            entry.iconIndex = b.value("icon", 0);
-                            bookmarks.push_back(std::move(entry));
-                        } else if (b.is_string()) {
-                            bookmarks.push_back({ b.get<std::string>(), 0 });
-                        }
-                    }
-                    m_Tree.SetBookmarks(std::move(bookmarks));
-                }
-
-                if (j.contains("search") && j["search"].is_object()) {
-                    m_SearchDialog.LoadState(j["search"]);
-                }
-            } catch (...) {
-                // Ignore parse errors, use defaults
-            }
-        }
-    }
-
-    // Clamp splitter
-    if (m_SplitterRatio < 0.1f) m_SplitterRatio = 0.1f;
-    if (m_SplitterRatio > 0.5f) m_SplitterRatio = 0.5f;
+    json uiRead;
+    if (load(m_uiSettingsFile, L"ui.json", uiRead)) GGPKExp::ReadUiSettings(uiRead, m_uiSettings);
+    m_uiSettingsFile->HoldWhile(GGPKExp::UiSettingsToJson(m_uiSettings));
 }
 
-// ---------------------------------------------------------------------------
-// ReadSmootherGGPKPath -- read GGPK path from Smoother's config files
-// ---------------------------------------------------------------------------
+// Each value on its own: one of the wrong kind keeps its default and costs no other.
+void GGPKExplorer::ReadSettings(const nlohmann::json& j) {
+    using GGPKExp::JsonValue;
+    m_SplitterRatio = GGPKExp::SavedSplitterRatio(JsonValue(j, "splitterRatio", m_SplitterRatio), m_SplitterRatio);
+    m_GgpkPath = JsonValue(j, "ggpkPath", m_GgpkPath);
+    m_ContentPanel.SetDatEditorPanelWidth(std::clamp(JsonValue(j, "datEditorPanelWidth", 400.0f), 300.0f, 800.0f));
+    m_Tree.SetSortMode(static_cast<GGPKExp::SortMode>(
+        GGPKExp::JsonChoice(j, "sortMode", 0, 4, static_cast<int>(m_Tree.GetSortMode()))));
 
+    if (const auto it = j.find("bookmarks"); it != j.end() && it->is_array()) {
+        std::vector<GGPKExp::BookmarkEntry> bookmarks;
+        for (const auto& b : *it) {
+            // Settings files of the first versions hold a bookmark as a plain path.
+            GGPKExp::BookmarkEntry entry;
+            entry.path = b.is_string() ? b.get<std::string>() : JsonValue(b, "path", std::string());
+            entry.iconIndex = GGPKExp::JsonChoice(b, "icon", 0, 9, 0);
+            if (!entry.path.empty()) bookmarks.push_back(std::move(entry));
+        }
+        m_Tree.SetBookmarks(std::move(bookmarks));
+    }
+    if (const auto it = j.find("search"); it != j.end() && it->is_object()) m_SearchDialog.LoadState(*it);
+}
+
+// The archive path the program knows: from the Smoother's own config, else from the general one
+// (AppPaths::Config::General, written by Config::saveGeneral).
 std::string GGPKExplorer::ReadSmootherGGPKPath() {
     wchar_t exePathBuf[MAX_PATH]{};
     DWORD len = GetModuleFileNameW(NULL, exePathBuf, MAX_PATH);
@@ -1129,7 +1020,6 @@ std::string GGPKExplorer::ReadSmootherGGPKPath() {
 
     fs::path exeDir = fs::path(exePathBuf).parent_path();
 
-    // 1. Try Configs/smoother/config.json -> "ggpkPathPoE2"
     {
         fs::path smootherCfg = exeDir / "Configs" / "smoother" / "config.json";
         if (fs::exists(smootherCfg)) {
@@ -1151,8 +1041,6 @@ std::string GGPKExplorer::ReadSmootherGGPKPath() {
         }
     }
 
-    // 2. Try the program's general config, Configs/general/config.json -> "smootherGGPKPath"
-    //    (POEFixer/core/AppPaths.h AppPaths::Config::General, written by Config::saveGeneral)
     {
         fs::path generalCfg = exeDir / "Configs" / "general" / "config.json";
         if (fs::exists(generalCfg)) {
@@ -1177,137 +1065,51 @@ std::string GGPKExplorer::ReadSmootherGGPKPath() {
     return {};
 }
 
-// ---------------------------------------------------------------------------
-// Recursive expand/collapse helpers
-// ---------------------------------------------------------------------------
-
-void GGPKExplorer::ExpandAllRecursive(const std::string& path) {
-    // The node, its ancestors and every folder below it, then one relinearize.
-    m_Tree.ExpandSubtree(path);
-}
-
-void GGPKExplorer::CollapseAllRecursive(const std::string& path) {
-    // The node and every folder below it, then one relinearize.
-    m_Tree.CollapseSubtree(path);
-}
-
-// ---------------------------------------------------------------------------
-// HandleContextMenuActions
-// ---------------------------------------------------------------------------
-
 void GGPKExplorer::HandleContextMenuActions() {
-    // Copy Path to clipboard
-    if (m_TreePanel.wantsCopyPath) {
-        m_TreePanel.wantsCopyPath = false;
-        const auto& path = m_TreePanel.GetSelectedPath();
-        if (!path.empty()) {
-            ImGui::SetClipboardText(path.c_str());
-            PluginLog(ctx(), "Info", "GGPKExplorer: copied path: %s", path.c_str());
-        }
+    const auto taken = [](bool& flag) { return std::exchange(flag, false); };
+    // The single-entry actions act on the entry the menu was opened for, the others on the selection.
+    const GGPKExp::SelectedEntry target = m_TreePanel.ContextTarget();
+
+    if (taken(m_TreePanel.wantsCopyPath)) {
+        ImGui::SetClipboardText(target.path.c_str());
+        PluginLog(ctx(), "Info", "GGPKExplorer: copied path: %s", target.path.c_str());
+    }
+    if (taken(m_TreePanel.wantsCopyName)) {
+        const std::string name = target.path.substr(target.path.rfind('/') + 1);
+        ImGui::SetClipboardText(name.c_str());
+        PluginLog(ctx(), "Info", "GGPKExplorer: copied name: %s", name.c_str());
     }
 
-    // Copy Name to clipboard
-    if (m_TreePanel.wantsCopyName) {
-        m_TreePanel.wantsCopyName = false;
-        const auto& path = m_TreePanel.GetSelectedPath();
-        if (!path.empty()) {
-            // Extract just the filename
-            auto slash = path.rfind('/');
-            std::string name = (slash != std::string::npos) ? path.substr(slash + 1) : path;
-            ImGui::SetClipboardText(name.c_str());
-            PluginLog(ctx(), "Info", "GGPKExplorer: copied name: %s", name.c_str());
-        }
+    const auto selectedPaths = [this]() {
+        std::vector<std::string> paths;
+        for (auto& entry : m_TreePanel.GetSelection()) paths.push_back(std::move(entry.path));
+        return paths;
+    };
+    if (taken(m_TreePanel.wantsRemoveBookmark)) m_Tree.RemoveBookmarks(selectedPaths());
+    if (taken(m_TreePanel.wantsAddBookmark)) m_Tree.SetBookmarks(selectedPaths(), m_TreePanel.bookmarkIconChoice);
+
+    if (taken(m_TreePanel.wantsExtractFile)) m_extractDialog->DoExtractFile(target);
+    if (taken(m_TreePanel.wantsReplaceFile)) m_extractDialog->DoReplaceFile(target);
+    if (taken(m_TreePanel.wantsExtractSelectedFiles)) m_extractDialog->DoExtractSelected(m_TreePanel.GetSelection());
+    if (taken(m_TreePanel.wantsExtractDir)) m_extractDialog->OpenExtractOptions(target.path);
+    if (taken(m_TreePanel.wantsSaveAs))
+        m_saveAsExporter->SaveSelectionAs(m_TreePanel.saveAsFormat, m_TreePanel.GetSelection());
+
+    if (taken(m_TreePanel.wantsExpandAll)) {
+        m_Tree.ExpandSubtree(target.path);
+        PluginLog(ctx(), "Info", "GGPKExplorer: expanded all: %s", target.path.c_str());
+    }
+    if (taken(m_TreePanel.wantsCollapseAll)) {
+        m_Tree.CollapseSubtree(target.path);
+        PluginLog(ctx(), "Info", "GGPKExplorer: collapsed all: %s", target.path.c_str());
     }
 
-    // Remove bookmark for selected items
-    if (m_TreePanel.wantsRemoveBookmark) {
-        m_TreePanel.wantsRemoveBookmark = false;
-        const auto& flatList = m_Tree.GetFlatList();
-        for (int idx : m_TreePanel.GetSelectedIndices()) {
-            if (idx >= 0 && idx < static_cast<int>(flatList.size())) {
-                m_Tree.RemoveBookmark(flatList[static_cast<uint32_t>(idx)].fullPath);
-            }
-        }
-    }
-
-    // Add bookmark with icon for selected items
-    if (m_TreePanel.wantsAddBookmark) {
-        m_TreePanel.wantsAddBookmark = false;
-        int iconIdx = m_TreePanel.bookmarkIconChoice;
-        const auto& flatList = m_Tree.GetFlatList();
-        for (int idx : m_TreePanel.GetSelectedIndices()) {
-            if (idx >= 0 && idx < static_cast<int>(flatList.size())) {
-                m_Tree.SetBookmark(flatList[static_cast<uint32_t>(idx)].fullPath, iconIdx);
-            }
-        }
-    }
-
-    // Extract File
-    if (m_TreePanel.wantsExtractFile) {
-        m_TreePanel.wantsExtractFile = false;
-        if (m_extractDialog) m_extractDialog->DoExtractFile();
-    }
-
-    // Replace File
-    if (m_TreePanel.wantsReplaceFile) {
-        m_TreePanel.wantsReplaceFile = false;
-        if (m_extractDialog) m_extractDialog->DoReplaceFile();
-    }
-
-    // Extract Selected Files
-    if (m_TreePanel.wantsExtractSelectedFiles) {
-        m_TreePanel.wantsExtractSelectedFiles = false;
-        if (m_extractDialog) m_extractDialog->DoExtractSelectedFiles();
-    }
-
-    // Save As (convert) — JSON/CSV/DDS/PNG
-    if (m_TreePanel.wantsSaveAs) {
-        m_TreePanel.wantsSaveAs = false;
-        if (m_saveAsExporter && !m_saveAsExporter->IsRunning())
-            m_saveAsExporter->SaveSelectionAs(m_TreePanel.saveAsFormat);
-    }
-
-    // Extract Directory
-    if (m_TreePanel.wantsExtractDir) {
-        m_TreePanel.wantsExtractDir = false;
-        const auto& selPath = m_TreePanel.GetSelectedPath();
-        if (!selPath.empty() && m_extractDialog) {
-            m_extractDialog->OpenExtractOptions(selPath);
-        }
-    }
-
-    // Expand All Children
-    if (m_TreePanel.wantsExpandAll) {
-        m_TreePanel.wantsExpandAll = false;
-        const auto& path = m_TreePanel.GetSelectedPath();
-        if (!path.empty()) {
-            ExpandAllRecursive(path);
-            PluginLog(ctx(), "Info", "GGPKExplorer: expanded all: %s", path.c_str());
-        }
-    }
-
-    // Collapse All Children
-    if (m_TreePanel.wantsCollapseAll) {
-        m_TreePanel.wantsCollapseAll = false;
-        const auto& path = m_TreePanel.GetSelectedPath();
-        if (!path.empty()) {
-            CollapseAllRecursive(path);
-            PluginLog(ctx(), "Info", "GGPKExplorer: collapsed all: %s", path.c_str());
-        }
-    }
-
-    // Open Search Dialog
-    if (m_TreePanel.wantsSearch) {
-        m_TreePanel.wantsSearch = false;
-        auto scopePaths = m_TreePanel.GetSelectedPaths();
-        m_SearchDialog.Open(scopePaths, m_TreePanel.wantsSearchFilesTab);
-        m_TreePanel.wantsSearchFilesTab = false;
+    if (taken(m_TreePanel.wantsSearch)) {
+        m_SearchDialog.Open(taken(m_TreePanel.wantsSearchFilesTab) ? GGPKExp::SearchDialog::FindReplace
+                                                                   : GGPKExp::SearchDialog::FindFile,
+                            m_TreePanel.GetSelection());
     }
 }
-
-// ---------------------------------------------------------------------------
-// Plugin factory
-// ---------------------------------------------------------------------------
 
 extern "C" PLUGIN_API PluginSDK::Plugin* CreatePlugin() { return new GGPKExplorer(); }
 extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) { delete plugin; }
@@ -1316,6 +1118,6 @@ extern "C" PLUGIN_API void DestroyPlugin(PluginSDK::Plugin* plugin) { delete plu
 POEFIXER_PLUGIN_INFO(
     "GGPKExplorer",
     "GGPK Explorer",
-    "1.0.6",
+    "1.0.7",
     "POEFixer",
     "Browses the game's content files: searchable file tree, viewers for tables, images, models and audio, and file extraction.")

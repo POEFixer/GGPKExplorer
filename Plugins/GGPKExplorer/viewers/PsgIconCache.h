@@ -6,53 +6,30 @@
 
 #include <string>
 #include <unordered_map>
-#include <vector>
 
 namespace GGPKExp {
 
 class GGPKManager;
 
-// Eagerly loads every unique DDS icon referenced by the PSG viewer and hands
-// out ImGui texture IDs by path. The cache owns the SRVs; clear() / destructor
-// releases them.
+// The skill tree's icon textures by archive path. PsgViewer loads them a few per frame and keeps
+// the texture ids it draws; the cache owns the views, so Clear() must not run between drawing a
+// frame and rendering it.
 class PsgIconCache {
 public:
     void Initialize(ID3D11Device* device, GGPKManager* manager);
 
-    // Returns an ImTextureID suitable for ImGui::Image / AddImage, or 0 if the
-    // icon was not loaded.
-    ImTextureID Get(const std::string& ggpkPath) const;
-
-    // Texture dimensions as they were decoded; both zero when unknown.
-    void GetSize(const std::string& ggpkPath, int& outW, int& outH) const;
+    // The icon's texture id, loaded on the first call for its path; 0 when it cannot be loaded.
+    ImTextureID Load(const std::string& ggpkPath);
 
     void Clear();
 
     size_t LoadedCount() const { return m_textures.size(); }
 
-    // Loads a single icon from the given GGPK path. Duplicates skipped.
-    // Exposed (not private) so callers can rate-limit icon loading by
-    // pumping one-at-a-time from the render loop.
-    bool LoadOne(const std::string& ggpkPath);
-
-    // Attempts to load one icon; catches SEH exceptions (NVIDIA driver crashes).
-    // Returns false on failure (not loaded, or crash caught). Safe to call repeatedly.
-    bool LoadOneSafe(const std::string& ggpkPath);
-
-    // Returns total loaded so far; used for progress display
-    size_t Size() const { return m_textures.size(); }
-
 private:
-    struct Entry {
-        Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> srv;
-        int width = 0;
-        int height = 0;
-    };
-
     ID3D11Device* m_device = nullptr;
     GGPKManager* m_manager = nullptr;
     // Keyed by lowercase path for case-insensitive lookup.
-    std::unordered_map<std::string, Entry> m_textures;
+    std::unordered_map<std::string, Microsoft::WRL::ComPtr<ID3D11ShaderResourceView>> m_textures;
 
     static std::string NormalizeKey(const std::string& path);
 };

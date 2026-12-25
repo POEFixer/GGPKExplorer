@@ -10,54 +10,48 @@
 
 namespace GGPKExp {
 
-/// Manages all D3D11 GPU resources and rendering for the mesh viewer.
+// Bone matrices the shader takes (16 KB): the range of the uint8 blend indices, as rigs reach about
+// 250 bones. Bones[] in MeshShaders.hlsl has the same size.
+inline constexpr int kMaxSkinBones = 256;
+
+/// The D3D11 objects of the model view and its drawing.
 class MeshRenderer {
 public:
-    ~MeshRenderer();
-
+    /// Creates the shaders and states on `device`; returns at once when they exist. A
+    /// changed device drops everything, the mesh buffers included.
     bool Initialize(ID3D11Device* device);
-    void ReleaseResources();
 
-    /// Create vertex and index buffers from parsed mesh data.
-    /// Returns false on failure (sets error string).
+    /// Uploads the mesh. False on failure, with the reason in `error`.
     bool CreateMeshBuffers(const Parsers::SmdMesh& mesh, std::string& error);
 
-    /// Render the scene to an offscreen render target.
+    /// Render the scene to an offscreen render target. The context's pipeline state is left
+    /// as it was found.
     ///
-    /// `skinningMatrices` (optional): pointer to a row-major palette of
-    /// `boneCount` 4x4 matrices (16 floats each), matching the row-vector
-    /// convention `palette[i] = bindInverse[i] * worldTransform[i]` produced
-    /// by `BuildSkinningPalette`. When provided, matrices are transposed on
-    /// upload (to match the project-wide column-major HLSL convention used
-    /// by MVP/World) and the vertices are skinned. Without a palette the
-    /// mesh draws unskinned.
+    /// `skinningMatrices`: BuildSkinningPalette's result, `boneCount` row-major matrices one after
+    /// another; null draws the mesh unskinned.
     ///
     /// renderMode: 0 = solid, 1 = wireframe, 2 = both.
     void RenderScene(int w, int h,
-                     MeshCamera& camera,
-                     MeshMaterial& material,
+                     const MeshCamera& camera,
+                     const MeshMaterial& material,
                      const Parsers::SmdMesh& mesh,
                      int renderMode,
                      const float* skinningMatrices = nullptr,
                      std::size_t boneCount = 0);
 
-    /// Get the SRV for the rendered texture (to display via ImGui::Image)
+    /// The picture of the last RenderScene
     ID3D11ShaderResourceView* GetRenderTargetSRV() const { return m_srv.Get(); }
 
-    /// Release GPU mesh buffers and reset vertex/index counts so the next
-    /// RenderScene() treats this viewer as "no mesh". Safe to call when
-    /// buffers are already empty. Used by MeshViewer::Clear() to prevent
-    /// stale buffers from being drawn with a freshly-loaded skeleton.
+    /// Without buffers RenderScene only clears the picture: a new skeleton must not be shown with
+    /// the last file's mesh.
     void ClearMeshBuffers();
 
-    // ----- Accessors -----
     uint32_t GetIndexCount() const { return m_indexCount; }
     uint32_t GetVertexCount() const { return m_vertexCount; }
     bool AreShadersReady() const { return m_shadersReady; }
 
 private:
-    // Constant buffer layout (16-byte aligned) — mirror of the cbuffer
-    // Constants in MeshShaders.h.
+    // Byte for byte the cbuffer Constants of MeshShaders.hlsl; matrices are transposed.
     struct alignas(16) CBData {
         float MVP[16];
         float World[16];
@@ -72,14 +66,13 @@ private:
     // Interleaved vertex: position, normal, uv, bone indices, bone weights.
     static constexpr unsigned kVertexStride = 40;
 
-    bool CompileShaders();
+    void ReleaseResources();
+    bool CreatePipeline();
     bool CreateRenderTarget(int w, int h);
 
-    // Device & context
     Microsoft::WRL::ComPtr<ID3D11Device> m_device;
     Microsoft::WRL::ComPtr<ID3D11DeviceContext> m_context;
 
-    // Render target
     Microsoft::WRL::ComPtr<ID3D11RenderTargetView> m_rtv;
     Microsoft::WRL::ComPtr<ID3D11DepthStencilView> m_dsv;
     Microsoft::WRL::ComPtr<ID3D11ShaderResourceView> m_srv;
@@ -87,22 +80,21 @@ private:
     Microsoft::WRL::ComPtr<ID3D11Texture2D> m_depthBuffer;
     int m_rtWidth = 0, m_rtHeight = 0;
 
-    // Shaders
     Microsoft::WRL::ComPtr<ID3D11VertexShader> m_vs;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psSolid;
     Microsoft::WRL::ComPtr<ID3D11PixelShader> m_psWire;
     Microsoft::WRL::ComPtr<ID3D11InputLayout> m_layout;
 
-    // Mesh buffers
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_vb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_ib;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_cb;
     Microsoft::WRL::ComPtr<ID3D11Buffer> m_boneCB;
 
-    // Pipeline states
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_rsSolid;
     Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_rsWire;
+    Microsoft::WRL::ComPtr<ID3D11RasterizerState> m_rsWireOverlay;    // over the solid pass
     Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_dss;
+    Microsoft::WRL::ComPtr<ID3D11DepthStencilState> m_dssOverlay;     // over the solid pass
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_blendOpaque;
     Microsoft::WRL::ComPtr<ID3D11BlendState> m_blendAlpha;
     Microsoft::WRL::ComPtr<ID3D11SamplerState> m_sampler;

@@ -5,22 +5,14 @@
 
 namespace GGPKExp { namespace Animation {
 
-// Renders the animation panel as a right-anchored strip at the current
-// cursor position. Caller must have reserved horizontal space equal to
-// `Width(state)` BEFORE calling this. `panelHeight` is the full vertical
-// space the panel occupies.
-//
-// Returns true if any persistent setting changed this frame (collapse
-// toggle or speed combo). Caller is responsible for bumping any dirty
-// timestamp for debounced saves.
+// Draws the clip panel at the cursor, Width(state) wide: the caller leaves that room at the right.
+// True when a setting that is saved changed (collapsed, follow, speed).
 bool RenderAnimationSidePanel(AnimationPlayer& player,
                               AnimationPanelState& state,
-                              float* playbackSpeed,   // new: if non-null,
-                                                      // combo also writes here
+                              float* playbackSpeed,   // the saved speed, can be null
                               float panelHeight);
 
-// Width in pixels that the panel will occupy given `state`.
-// Collapsed: kCollapsedWidth. Expanded: state.width.
+// The panel's width: kCollapsedWidth, or state.width within the two limits below.
 float Width(const AnimationPanelState& state);
 
 inline constexpr float kCollapsedWidth = 20.0f;

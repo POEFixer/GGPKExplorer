@@ -2,33 +2,33 @@
 
 #include "../Result.h"
 #include "AocTypes.h"
+#include <cstdint>
+#include <functional>
 #include <string>
-
-namespace GGPKExp { class GGPKManager; }
+#include <vector>
 
 namespace GGPKExp { namespace Parsers {
 
-// Merges the extends chain starting from `leaf`. Uses GGPKManager to resolve
-// parent paths ("Metadata/Foo" → "Metadata/Foo.aoc"), parse them (tokenizer+parser),
-// and merge with child-wins semantics.
-//
-// The special path "Metadata/Parent" is a sentinel meaning "no actual parent" —
-// it short-circuits the chain walk without warning.
-//
-// Depth limit: 16. Exceeding → soft warning, merge truncated.
-// Cycle detection: via visited-path set. Cycle → soft warning, merge stops.
-// Missing parent or parse failure → soft warning, merge continues with what we have.
-//
-// Returns AocDocument with merged AocFile, inheritance chain, and warnings.
-Result<AocDocument> ResolveExtends(const AocFile& leaf, GGPKManager* ggpkMgr);
-
-// The model a merged .aoc names: the `skin` of its SkinMesh block (a .sm path,
-// possibly without the extension) and the `skeleton` of its
-// ClientAnimationController block (an .ast path). Empty when absent.
-struct AocModelRefs {
-    std::string skinPath;
-    std::string skeletonPath;
+// Reads an archive file by its path. A file the archive does not hold is Ok with no value set
+// (`found` false); Fail is a file that is there and cannot be read.
+struct AocFileBytes {
+    bool                 found = false;
+    std::vector<uint8_t> bytes;
 };
-AocModelRefs FindModelRefs(const AocFile& merged);
+using AocReadFile = std::function<Result<AocFileBytes>(const std::string& path)>;
+
+// The skin mesh and skeleton of the .ao `leaf` (whose own path is `leafPath`): its own lines,
+// and for a line it does not have the nearest parent's. A file may have several parents; they
+// are followed in file order, each with its own parents first. The walk ends as soon as both
+// are known.
+//
+// A parent is looked up as `<path>.ao`, then `<path>.aoc` (the other way round for an .aoc
+// leaf: archives of the time before PoE2 1.0 hold both), then as written.
+// "nothing" and "Metadata/Parent" are the roots every chain ends in; they name no model.
+//
+// A parent that is missing, unreadable or visited twice, and a chain deeper than 16, leaves a
+// warning and the walk goes on without it.
+AocModelRefs ResolveModelRefs(const AocFile& leaf, const std::string& leafPath,
+                              const AocReadFile& readFile);
 
 }} // namespace GGPKExp::Parsers

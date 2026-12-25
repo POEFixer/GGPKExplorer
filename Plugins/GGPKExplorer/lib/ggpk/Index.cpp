@@ -9,6 +9,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 
 namespace GGPK {
 
@@ -20,7 +21,6 @@ Index::Index(const std::string& filePath, bool parsePaths, std::unique_ptr<IBund
     }
     m_factory = std::move(factory);
 
-    // Open _.index.bin as a bundle
     Host::LogInfo("[GGPK] Opening index: " + filePath
                   + (mode == OpenMode::ReadOnly ? " (read-only)" : ""));
     m_baseBundle = std::make_unique<Bundle>(filePath, nullptr, mode);
@@ -30,14 +30,27 @@ Index::Index(const std::string& filePath, bool parsePaths, std::unique_ptr<IBund
         MarkReadOnly("_.index.bin could only be opened read-only: " + m_baseBundle->GetReadOnlyReason());
         Host::LogWarn("[GGPK] Index opened read-only (" + m_readOnlyReason + "); writes are refused");
     }
+    Load(parsePaths);
+}
 
-    // Decompress the index data
-    auto data = m_baseBundle->ReadAll();
-    if (m_readOnly)
-        m_baseBundle->CloseStorage();   // never written: do not keep _.index.bin open
-    Host::LogInfo("[GGPK] Index decompressed: " + std::to_string(data.size()) + " bytes");
-    ParseIndexData(data);
+Index::Index(IIndexStorage& storage, bool parsePaths, std::unique_ptr<IBundleFactory> factory, OpenMode mode)
+    : m_factory(std::move(factory))
+    , m_storage(&storage) {
+    if (mode == OpenMode::ReadOnly)
+        MarkReadOnly("opened read-only");
+    m_baseBundle = std::make_unique<Bundle>(storage.Read());
+    Load(parsePaths);
+}
 
+Index::~Index() = default;
+
+void Index::Load(bool parsePaths) {
+    {
+        const auto data = m_baseBundle->ReadAll();
+        m_baseBundle->ReleaseStorage();   // Save writes a new one; nothing reads this one again
+        Host::LogInfo("[GGPK] Index decompressed: " + std::to_string(data.size()) + " bytes");
+        ParseIndexData(data);
+    }
     Host::LogInfo("[GGPK] Parsed: " + std::to_string(m_bundles.size()) + " bundles, "
         + std::to_string(m_files.size()) + " files, "
         + std::to_string(m_directories.size()) + " directories"
@@ -45,81 +58,55 @@ Index::Index(const std::string& filePath, bool parsePaths, std::unique_ptr<IBund
 
     if (parsePaths) {
         int failed = ParsePaths();
-        if (failed != 0) {
+        if (failed != 0)
             Host::LogWarn("[GGPK] ParsePaths: " + std::to_string(failed) + " file(s) failed path resolution (orphaned hash entries, safe to ignore)");
-        }
-    }
-}
-
-Index::Index(std::vector<uint8_t> bundleData, bool parsePaths, std::unique_ptr<IBundleFactory> factory,
-             OpenMode mode)
-    : m_factory(std::move(factory)) {
-    if (mode == OpenMode::ReadOnly)
-        MarkReadOnly("opened read-only");
-
-    m_baseBundle = std::make_unique<Bundle>(std::move(bundleData));
-
-    auto data = m_baseBundle->ReadAll();
-    Host::LogInfo("[GGPK] Index decompressed (from memory): " + std::to_string(data.size()) + " bytes");
-    ParseIndexData(data);
-
-    Host::LogInfo("[GGPK] Parsed: " + std::to_string(m_bundles.size()) + " bundles, "
-        + std::to_string(m_files.size()) + " files, "
-        + std::to_string(m_directories.size()) + " directories");
-
-    if (parsePaths) {
-        int failed = ParsePaths();
-        if (failed != 0) {
-            Host::LogWarn("[GGPK] ParsePaths: " + std::to_string(failed) + " file(s) failed path resolution (orphaned hash entries, safe to ignore)");
-        }
-    }
-}
-
-Index::~Index() {
-    // Clean up any pending writes
-    if (m_bundleToWrite) {
-        m_bundleToWriteOwned.reset();
-        m_bundleToWrite = nullptr;
+    } else if (m_readOnly) {
+        std::vector<uint8_t>().swap(m_directoryBundleData);   // 75 MB of the game's index
     }
 }
 
 void Index::ParseIndexData(const std::vector<uint8_t>& data) {
     const uint8_t* p = data.data();
-    const uint8_t* end = data.data() + data.size();
+    const uint8_t* const end = p + data.size();
 
+    // Every count and length is untrusted: checked against the bytes that are left before it
+    // sizes a buffer or moves the pointer.
+    auto left = [&] { return static_cast<int64_t>(end - p); };
     auto readInt = [&]() -> int32_t {
-        if (p + sizeof(int32_t) > end) throw std::runtime_error("Index data truncated");
+        if (left() < static_cast<int64_t>(sizeof(int32_t))) throw std::runtime_error("Index data truncated");
         int32_t val;
         std::memcpy(&val, p, sizeof(int32_t));
         p += sizeof(int32_t);
         return val;
     };
+    auto readCount = [&](int64_t bytesEach, const char* what) -> size_t {
+        const int32_t count = readInt();
+        if (count < 0 || count * bytesEach > left())
+            throw std::runtime_error("Index data truncated (" + std::string(what) + ")");
+        return static_cast<size_t>(count);
+    };
 
-    // Read bundles
-    int32_t bundleCount = readInt();
-    m_bundles.reserve(static_cast<size_t>(bundleCount));
+    const size_t bundleCount = readCount(2 * sizeof(int32_t), "bundles");
+    m_bundles.reserve(bundleCount);
 
-    for (int32_t i = 0; i < bundleCount; ++i) {
-        int32_t pathLength = readInt();
-        if (p + pathLength > end) throw std::runtime_error("Index data truncated (bundle path)");
-        std::string path(reinterpret_cast<const char*>(p), static_cast<size_t>(pathLength));
+    for (size_t i = 0; i < bundleCount; ++i) {
+        const size_t pathLength = readCount(1, "bundle path");
+        std::string path(reinterpret_cast<const char*>(p), pathLength);
         p += pathLength;
         int32_t uncompressedSize = readInt();
 
-        auto br = std::make_unique<BundleRecord>(path, uncompressedSize, this, i);
-        if (path.find(CUSTOM_BUNDLE_BASE_PATH) == 0)
-            m_customBundles.push_back(br.get());
-        m_bundles.push_back(std::move(br));
+        m_bundles.push_back(std::make_unique<BundleRecord>(std::move(path), uncompressedSize, this, static_cast<int32_t>(i)));
+        if (m_bundles.back()->IsCustom())
+            m_customBundles.push_back(m_bundles.back().get());
     }
 
-    // Read files
-    int32_t fileCount = readInt();
-    m_files.reserve(static_cast<size_t>(fileCount));
+    const size_t fileCount = readCount(FileRecord::RECORD_LENGTH, "file records");
+    m_files.reserve(fileCount);
+    if (!m_readOnly)
+        m_fileOrder.reserve(fileCount);
 
-    for (int32_t i = 0; i < fileCount; ++i) {
-        if (p + sizeof(uint64_t) + sizeof(int32_t) * 3 > end)
-            throw std::runtime_error("Index data truncated (file record)");
-
+    size_t doubled = 0;
+    for (size_t i = 0; i < fileCount; ++i) {
         uint64_t nameHash;
         std::memcpy(&nameHash, p, sizeof(uint64_t));
         p += sizeof(uint64_t);
@@ -132,26 +119,30 @@ void Index::ParseIndexData(const std::vector<uint8_t>& data) {
             throw std::runtime_error("Invalid bundle index in file record");
 
         auto* bundle = m_bundles[static_cast<size_t>(bundleIndex)].get();
-        auto fr = std::make_unique<FileRecord>(nameHash, bundle, offset, size);
-        bundle->AddFile(fr.get());
-        auto* frPtr = fr.get();
-        m_files.emplace(nameHash, std::move(fr));
-        (void)frPtr;
+        bundle->m_committedEnd = (std::max)(bundle->m_committedEnd, static_cast<int64_t>(offset) + size);
+        const auto [it, added] = m_files.try_emplace(nameHash);
+        if (!added) {
+            ++doubled;
+            continue;
+        }
+        it->second = std::make_unique<FileRecord>(nameHash, bundle, offset, size);
+        bundle->AddFile(it->second.get());
+        if (!m_readOnly)
+            m_fileOrder.push_back(it->second.get());
     }
+    if (doubled != 0)
+        Host::LogWarn("[GGPK] " + std::to_string(doubled) + " file record(s) with a path hash already read were ignored (damaged index)");
 
-    // Read directories
-    int32_t directoryCount = readInt();
-    m_directories.resize(static_cast<size_t>(directoryCount));
-    size_t dirBytes = static_cast<size_t>(directoryCount) * sizeof(IndexDirectoryRecord);
-    if (p + dirBytes > end) throw std::runtime_error("Index data truncated (directories)");
-    std::memcpy(m_directories.data(), p, dirBytes);
+    m_directories.resize(readCount(sizeof(IndexDirectoryRecord), "directories"));
+    const size_t dirBytes = m_directories.size() * sizeof(IndexDirectoryRecord);
+    if (dirBytes != 0)
+        std::memcpy(m_directories.data(), p, dirBytes);
     p += dirBytes;
 
-    // Remaining data is the directory bundle data
-    size_t remaining = static_cast<size_t>(end - p);
-    m_directoryBundleData.assign(p, p + remaining);
+    // The rest is the directory bundle: the paths, compressed (ParsePaths).
+    m_directoryBundleData.assign(p, end);
 
-    // Detect hash algorithm
+    // The first directory is the root: the hash of its empty path tells the algorithm.
     if (!m_directories.empty())
         m_useMurmurHash = (m_directories[0].pathHash == NameHash::MURMUR_EMPTY_HASH);
 }
@@ -160,10 +151,20 @@ int Index::ParsePaths() {
     if (m_pathsParsed)
         return 0;
 
-    // Decompress the directory bundle data (it's a bundle within the index)
-    auto dirBundleData = m_directoryBundleData; // copy
-    Bundle dirBundle{std::move(dirBundleData)};
-    auto directory = dirBundle.ReadAll();
+    if (m_readOnly && m_directoryBundleData.empty())
+        throw std::runtime_error("The paths of this read-only index were not kept: open it with its paths");
+
+    // Decompress the directory bundle data (it's a bundle within the index). Save writes the
+    // stored bytes back, a read-only index needs them no more.
+    std::vector<uint8_t> directory;
+    {
+        std::vector<uint8_t> stored;
+        if (m_readOnly)
+            stored.swap(m_directoryBundleData);
+        else
+            stored = m_directoryBundleData;
+        directory = Bundle(std::move(stored)).ReadAll();
+    }
 
     int failed = 0;
     int skippedDirs = 0;
@@ -179,8 +180,7 @@ int Index::ParsePaths() {
     std::string lower;
 
     for (const auto& d : m_directories) {
-        // Directory records were memcpy'd raw from the index file — validate
-        // before forming pointers (corrupt offsets would read wild memory).
+        // Untrusted: a corrupt offset or size must not become a pointer.
         if (d.offset < 0 || d.size < 4 ||
             static_cast<int64_t>(d.offset) + d.size > dirDataSize) {
             ++skippedDirs;
@@ -207,12 +207,11 @@ int Index::ParsePaths() {
             } else {
                 index -= 1;
 
-                // Read null-terminated string
                 const uint8_t* strStart = ptr;
                 while (ptr < dataEnd && *ptr != 0)
                     ++ptr;
                 size_t strLen = static_cast<size_t>(ptr - strStart);
-                if (ptr < dataEnd) ++ptr; // skip null terminator
+                if (ptr < dataEnd) ++ptr;
 
                 // Prefix + current string (no prefix when the index is out of range)
                 const bool hasPrefix = index >= 0 && index < static_cast<int32_t>(tempCount);
@@ -233,10 +232,9 @@ int Index::ParsePaths() {
                         combined.clear();
                     combined.append(reinterpret_cast<const char*>(strStart), strLen);
 
-                    // File path - look up by hash
                     uint64_t hash;
                     if (m_useMurmurHash) {
-                        // Lowercase for MurmurHash (the same rule as NameHash::ComputeHash)
+                        // The same rule as NameHash::ComputeHash.
                         lower.resize(combined.size());
                         for (size_t i = 0; i < combined.size(); ++i)
                             lower[i] = static_cast<char>(NameHash::AsciiLower(static_cast<uint8_t>(combined[i])));
@@ -298,8 +296,7 @@ std::unique_ptr<DirectoryNode> Index::BuildTree(bool ignoreNullPath) {
     for (auto* fr : sortedFiles) {
         const auto& path = fr->GetPath();
 
-        // Split path by '/' (exactly as before: the directory segments are what the loop
-        // below yields up to the last '/', the file name is what follows it)
+        // The directory segments up to the last '/', then the file name.
         segments.clear();
         size_t start = 0;
         size_t lastSlash = path.rfind('/');
@@ -325,8 +322,7 @@ std::unique_ptr<DirectoryNode> Index::BuildTree(bool ignoreNullPath) {
             // Sorted paths keep each directory's files contiguous: the only existing child
             // directory this segment can name is the parent's most recently created one
             // (the chain leaves it only for files of the parent itself, e.g. "a//x"
-            // between "a//b/c" and "a//d/e"). Same tree, children and order as the old
-            // GetOrCreateChildDir scan over every child (gate: ggpk_bundle_test build_tree).
+            // between "a//b/c" and "a//d/e"). Gate: ggpk_bundle_test build_tree.
             DirectoryNode*& last = lastChildDir[parent];
             if (!last || last->GetName() != segments[i])
                 last = parent->AddChildDir(std::string(segments[i]));
@@ -334,7 +330,6 @@ std::unique_ptr<DirectoryNode> Index::BuildTree(bool ignoreNullPath) {
             chain.push_back({segments[i], parent});
         }
 
-        // Add file node
         parent->AddChild(std::make_unique<FileNode>(path.substr(start), fr, parent));
     }
 
@@ -351,86 +346,88 @@ uint64_t Index::ComputeNameHash(const std::string& path) const {
     return NameHash::ComputeHash(path, m_useMurmurHash);
 }
 
-Bundle* Index::GetBundleToWrite(int32_t& originalSize) {
-    originalSize = 0;
+namespace {
 
-    // Check existing custom bundles for one with space
-    for (auto* cb : m_customBundles) {
-        // Calculate current size from files. int64: index records are untrusted
-        // disk data — corrupt offsets must not overflow into a bogus small size.
-        int64_t maxEnd = 0;
-        for (auto* f : cb->GetFiles()) {
-            int64_t end = static_cast<int64_t>(f->GetOffset()) + f->GetSize();
-            if (end > maxEnd) maxEnd = end;
-        }
-
-        if (maxEnd >= maxBundleSize)
-            continue;
-
-        auto bundle = cb->TryGetBundle();
-        // Skip any custom bundle we can't actually write to, and create a fresh
-        // on-disk one instead. Two cases: a read-only fallback open (file locked by
-        // the running game), and a GGPK sub-stream — when the custom bundle's
-        // on-disk file is missing, the factory resolves it read-only from inside
-        // Content.ggpk; writing to that stream fails with a cryptic badbit and no
-        // OS error (the "<custom bundle> ... disk full or file locked?" report).
-        if (!bundle || !bundle->IsWritable())
-            continue;
-
-        // The index can claim more file data in this bundle than the file on
-        // disk actually contains (stale state after an interrupted previous
-        // save: bundle rewritten but index not, or vice versa). Seeding the
-        // write buffer from such a bundle reads past the end of its content
-        // (crash_506) — skip it; files re-patched this session are redirected
-        // to a fresh bundle, healing the index as they are written.
-        if (maxEnd > bundle->GetUncompressedSize()) {
-            Host::LogWarn("[GGPK] Custom bundle " + cb->GetPath() + " holds "
-                + std::to_string(bundle->GetUncompressedSize())
-                + " bytes but the index expects " + std::to_string(maxEnd)
-                + " — skipping it for writes (stale bundle from an interrupted save)");
-            continue;
-        }
-
-        originalSize = static_cast<int32_t>(maxEnd);
-        m_bundleToWriteOwned = std::move(bundle);
-        m_bundleToWrite = m_bundleToWriteOwned.get();
-        return m_bundleToWrite;
-    }
-
-    // Create a new custom bundle
-    std::string path = std::string(CUSTOM_BUNDLE_BASE_PATH) + std::to_string(m_customBundles.size());
-
-    // Check for name collision
-    for (auto* cb : m_customBundles) {
-        if (cb->GetPathBase() == path) {
-            for (int i = 0; ; ++i) {
-                path = std::string(CUSTOM_BUNDLE_BASE_PATH) + std::to_string(i);
-                bool exists = false;
-                for (auto* cb2 : m_customBundles) {
-                    if (cb2->GetPathBase() == path) { exists = true; break; }
-                }
-                if (!exists) break;
-            }
-            break;
-        }
-    }
-
-    auto* bundle = CreateBundle(path);
-    m_customBundles.push_back(bundle->GetRecord());
-    originalSize = 0;
-    return bundle;
+/// End of the last file of `bundle` as its records are now. int64: records come from disk, a
+/// corrupt offset must not overflow into a small size.
+int64_t EndOfFiles(const BundleRecord& bundle) {
+    int64_t end = 0;
+    for (const FileRecord* f : bundle.GetFiles())
+        end = (std::max)(end, static_cast<int64_t>(f->GetOffset()) + f->GetSize());
+    return end;
 }
 
-Bundle* Index::CreateBundle(const std::string& bundlePath) {
-    auto br = std::make_unique<BundleRecord>(bundlePath, 0, this, static_cast<int32_t>(m_bundles.size()));
-    std::string fullPath;
-    auto stream = m_factory->CreateBundle(bundlePath + ".bundle.bin", fullPath);
-    m_bundleToWriteOwned = std::make_unique<Bundle>(std::move(stream), br.get(), std::move(fullPath));
-    m_bundleToWrite = m_bundleToWriteOwned.get();
+} // namespace
 
-    m_baseBundle->SetUncompressedSize(m_baseBundle->GetUncompressedSize() + br->GetRecordLength());
-    m_bundles.push_back(std::move(br));
-    return m_bundleToWrite;
+void Index::OpenBundleToWrite() {
+    ThrowIfChangedOnDisk();
+
+    for (auto* cb : m_customBundles) {
+        // What the index on disk names stays where it is until a new index replaces it: an
+        // Apply that stops half way leaves the installed game as it was.
+        const int64_t used = (std::max)(EndOfFiles(*cb), cb->m_committedEnd);
+        if (used >= maxBundleSize)
+            continue;
+        try {
+            auto bundle = m_factory->GetBundle(cb);
+            // Held by the running game, or without a file of its own (read from inside
+            // Content.ggpk).
+            if (bundle->IsReadOnly())
+                continue;
+            // The index can claim more than the file holds (a bundle of an older save): its
+            // files written this session go to another bundle, which heals the index
+            // (crash_506).
+            if (used > bundle->GetUncompressedSize()) {
+                Host::LogWarn("[GGPK] Custom bundle " + cb->GetPath() + " holds "
+                    + std::to_string(bundle->GetUncompressedSize())
+                    + " bytes but the index expects " + std::to_string(used)
+                    + "; skipping it for writes (stale bundle from an interrupted save)");
+                continue;
+            }
+            auto content = bundle->Read(0, static_cast<int32_t>(used));
+            m_bundleToWrite = std::move(bundle);
+            m_writeBuffer = std::move(content);
+            return;
+        } catch (const std::exception& ex) {
+            Host::LogWarn("[GGPK] Custom bundle " + cb->GetPath() + " cannot be read; skipping it for writes: " + ex.what());
+        }
+    }
+
+    // A new custom bundle under a name neither this index nor the one on disk uses.
+    auto nameOf = [](size_t n) { return BundleRecord::kCustomPath + std::to_string(n); };
+    auto taken = [&](size_t n) {
+        const std::string name = nameOf(n);
+        return std::any_of(m_customBundles.begin(), m_customBundles.end(), [&](const BundleRecord* b) { return b->GetPathBase() == name; })
+            || std::find(m_deleteOnCommit.begin(), m_deleteOnCommit.end(), name + ".bundle.bin") != m_deleteOnCommit.end();
+    };
+    size_t n = m_customBundles.size();
+    if (taken(n))
+        for (n = 0; taken(n); ++n) {}
+
+    auto record = std::make_unique<BundleRecord>(nameOf(n), 0, this, static_cast<int32_t>(m_bundles.size()));
+    m_factory->CreateBundle(record->GetPath());
+    auto bundle = m_factory->GetBundle(record.get());
+    if (bundle->IsReadOnly())
+        throw std::runtime_error("Cannot write " + record->GetPath() + " (" + bundle->GetReadOnlyReason() + ")");
+    m_bundles.push_back(std::move(record));
+    m_customBundles.push_back(m_bundles.back().get());
+    m_bundleToWrite = std::move(bundle);
+    m_writeBuffer.clear();
+}
+
+void Index::SaveBundleToWrite() {
+    // Its file is replaced: nothing read from the old one may be served afterwards.
+    m_readCache.InvalidateBundle(m_bundleToWrite->GetRecord());
+    ++m_storageGeneration;
+    m_bundleToWrite->Save(m_writeBuffer);
+    m_bundleToWrite.reset();
+    m_writeBuffer.clear();
+}
+
+void Index::ThrowIfChangedOnDisk() const {
+    if (!(m_storage ? m_storage->IsCurrent() : m_baseBundle->IsCurrentOnDisk()))
+        throw std::runtime_error("The game files were changed since they were opened (by the game's update, Smoother or "
+                                 "GGPK Explorer). The change was not saved: load them again and repeat it.");
 }
 
 void Index::ThrowIfReadOnly() const {
@@ -440,7 +437,6 @@ void Index::ThrowIfReadOnly() const {
 }
 
 void Index::Save() {
-    // A read-only index fails before anything is written.
     ThrowIfReadOnly();
     std::unique_lock<std::shared_mutex> storage(m_storageMutex);
     std::lock_guard<std::mutex> io(ioMutex);
@@ -449,112 +445,88 @@ void Index::Save() {
 
 void Index::SaveLocked() {
     ThrowIfReadOnly();
+    if (!m_unsaved) {
+        Host::LogInfo("[GGPK] Nothing to save: no file was written since the index was read or saved");
+        return;
+    }
+    ThrowIfChangedOnDisk();
     // Bundles are rewritten and BundleRecords may be erased below: nothing read before
     // may be served afterwards (and no cached handle is kept on a file being rewritten).
     m_readCache.Clear();
     ++m_storageGeneration;
 
-    // Save any pending bundle writes
-    if (m_bundleToWrite && !m_writeBuffer.empty()) {
-        m_bundleToWrite->Save(m_writeBuffer);
-        m_bundleToWriteOwned.reset();
-        m_bundleToWrite = nullptr;
-        m_writeBuffer.clear();
-    }
-    m_bundleToWriteOwned.reset();
-    m_bundleToWrite = nullptr;
+    // 1. The pending custom bundle. It keeps every byte the index on disk names.
+    if (m_bundleToWrite && !m_writeBuffer.empty())
+        SaveBundleToWrite();
+    m_bundleToWrite.reset();
 
-    // Remove empty custom bundles
-    for (int i = static_cast<int>(m_customBundles.size()) - 1; i >= 0; --i) {
-        auto* cb = m_customBundles[static_cast<size_t>(i)];
-        if (cb->GetFiles().empty()) {
-            m_customBundles.erase(m_customBundles.begin() + i);
-            // Remove from m_bundles too
-            for (auto it = m_bundles.begin(); it != m_bundles.end(); ++it) {
-                if (it->get() == cb) {
-                    std::string bundlePath = cb->GetPath();
-                    m_baseBundle->SetUncompressedSize(m_baseBundle->GetUncompressedSize() - cb->GetRecordLength());
-                    m_retiredBundles.push_back(std::move(*it));   // never freed while the Index lives
-                    m_bundles.erase(it);
-                    m_factory->DeleteBundle(bundlePath);
-                    break;
-                }
-            }
-        }
-    }
+    // 2. Drop the custom bundles without files. Their files stay until step 4: the index on
+    //    disk names them.
+    std::erase_if(m_customBundles, [this](BundleRecord* cb) {
+        if (!cb->GetFiles().empty())
+            return false;
+        const auto it = std::find_if(m_bundles.begin(), m_bundles.end(), [cb](const auto& b) { return b.get() == cb; });
+        m_deleteOnCommit.push_back(cb->GetPath());
+        m_retiredBundles.push_back(std::move(*it));   // never freed while the Index lives
+        m_bundles.erase(it);
+        return true;
+    });
 
-    // Reindex bundle indices
-    for (int32_t i = 0; i < static_cast<int32_t>(m_bundles.size()); ++i) {
-        // BundleIndex is const in the record, but we need to update references
-        // This is handled by serialization using the current vector order
-    }
+    // 3. The index, in one step.
+    m_baseBundle->Save(SerializeIndexData());
+    if (m_storage)
+        m_storage->Replace(m_baseBundle->TakeMemoryData());
 
-    // Serialize all data
-    std::vector<uint8_t> indexData;
-    // Reserve approximate size
-    indexData.reserve(static_cast<size_t>(m_baseBundle->GetUncompressedSize()));
-
-    // Write bundle count + bundles
-    int32_t bundleCount = static_cast<int32_t>(m_bundles.size());
-    indexData.insert(indexData.end(),
-                     reinterpret_cast<uint8_t*>(&bundleCount),
-                     reinterpret_cast<uint8_t*>(&bundleCount) + sizeof(int32_t));
-
-    for (auto& b : m_bundles)
-        b->Serialize(indexData);
-
-    // Write file count + files
-    int32_t fileCount = static_cast<int32_t>(m_files.size());
-    indexData.insert(indexData.end(),
-                     reinterpret_cast<uint8_t*>(&fileCount),
-                     reinterpret_cast<uint8_t*>(&fileCount) + sizeof(int32_t));
-
-    // We need to serialize FileRecords with updated bundle indices.
-    // Build a map from BundleRecord* to new index.
-    std::unordered_map<BundleRecord*, int32_t> bundleIndexMap;
-    for (int32_t i = 0; i < static_cast<int32_t>(m_bundles.size()); ++i)
-        bundleIndexMap[m_bundles[static_cast<size_t>(i)].get()] = i;
-
-    for (auto& [hash, fr] : m_files) {
-        // Serialize with correct bundle index
-        size_t pos = indexData.size();
-        indexData.resize(pos + FileRecord::RECORD_LENGTH);
-
-        uint64_t pathHash = fr->GetPathHash();
-        std::memcpy(indexData.data() + pos, &pathHash, sizeof(uint64_t));
-        pos += sizeof(uint64_t);
-
-        int32_t bundleIdx = bundleIndexMap[fr->GetBundleRecord()];
-        std::memcpy(indexData.data() + pos, &bundleIdx, sizeof(int32_t));
-        pos += sizeof(int32_t);
-
-        int32_t offset = fr->GetOffset();
-        std::memcpy(indexData.data() + pos, &offset, sizeof(int32_t));
-        pos += sizeof(int32_t);
-
-        int32_t size = fr->GetSize();
-        std::memcpy(indexData.data() + pos, &size, sizeof(int32_t));
-    }
-
-    // Write directory count + directories
-    int32_t dirCount = static_cast<int32_t>(m_directories.size());
-    indexData.insert(indexData.end(),
-                     reinterpret_cast<uint8_t*>(&dirCount),
-                     reinterpret_cast<uint8_t*>(&dirCount) + sizeof(int32_t));
-
-    size_t dirBytes = m_directories.size() * sizeof(IndexDirectoryRecord);
-    indexData.insert(indexData.end(),
-                     reinterpret_cast<uint8_t*>(m_directories.data()),
-                     reinterpret_cast<uint8_t*>(m_directories.data()) + dirBytes);
-
-    // Write directory bundle data
-    indexData.insert(indexData.end(), m_directoryBundleData.begin(), m_directoryBundleData.end());
-
-    // Save the index as a bundle
-    m_baseBundle->Save(indexData);
+    // 4. From here on the new index counts.
+    m_unsaved = false;
+    for (auto* cb : m_customBundles)
+        cb->m_committedEnd = EndOfFiles(*cb);
+    for (const std::string& path : std::exchange(m_deleteOnCommit, {}))
+        m_factory->DeleteBundle(path);
 }
 
-// FileRecord::Read implementation (needs Index and Bundle)
+std::vector<uint8_t> Index::SerializeIndexData() {
+    int64_t total = 3 * sizeof(int32_t) + static_cast<int64_t>(m_fileOrder.size()) * FileRecord::RECORD_LENGTH
+        + static_cast<int64_t>(m_directories.size() * sizeof(IndexDirectoryRecord) + m_directoryBundleData.size());
+    for (const auto& b : m_bundles)
+        total += static_cast<int64_t>(2 * sizeof(int32_t) + b->GetPathBase().size());
+    if (total > INT32_MAX)
+        throw std::runtime_error("The index is too large to save");
+
+    std::vector<uint8_t> data(static_cast<size_t>(total));
+    uint8_t* p = data.data();
+    auto put = [&p](const void* from, size_t size) {
+        if (size != 0)
+            std::memcpy(p, from, size);
+        p += size;
+    };
+    auto putInt = [&put](int32_t value) { put(&value, sizeof(value)); };
+
+    putInt(static_cast<int32_t>(m_bundles.size()));
+    for (size_t i = 0; i < m_bundles.size(); ++i) {
+        BundleRecord& b = *m_bundles[i];
+        b.m_bundleIndex = static_cast<int32_t>(i);   // dropping a bundle moves the ones behind it
+        putInt(static_cast<int32_t>(b.GetPathBase().size()));
+        put(b.GetPathBase().data(), b.GetPathBase().size());
+        putInt(b.GetUncompressedSize());
+    }
+
+    putInt(static_cast<int32_t>(m_fileOrder.size()));
+    for (const FileRecord* f : m_fileOrder) {
+        const uint64_t hash = f->GetPathHash();
+        put(&hash, sizeof(hash));
+        putInt(f->GetBundleRecord()->GetBundleIndex());
+        putInt(f->GetOffset());
+        putInt(f->GetSize());
+    }
+
+    putInt(static_cast<int32_t>(m_directories.size()));
+    put(m_directories.data(), m_directories.size() * sizeof(IndexDirectoryRecord));
+    put(m_directoryBundleData.data(), m_directoryBundleData.size());
+    return data;
+}
+
+// The FileRecord methods are here because they need Index and Bundle.
 std::vector<uint8_t> FileRecord::Read(Bundle* bundle) const {
     if (bundle) {
         return bundle->Read(m_offset, m_size);
@@ -565,11 +537,8 @@ std::vector<uint8_t> FileRecord::Read(Bundle* bundle) const {
     BundleRecord* record;
     int32_t offset, size;
     {
-        // Check if this file was redirected to the pending write buffer.
-        // During patching, Write() redirects files to a custom bundle (e.g. LibGGPK3/0)
-        // and stores data in Index::m_writeBuffer. The custom bundle is NOT saved to disk
-        // until Index::Save(), so subsequent reads must pull from the buffer directly —
-        // before any cache or bundle on disk is consulted.
+        // Until the open custom bundle is saved, the bytes written into it exist only in the
+        // write buffer: it comes before any cache or bundle on disk.
         std::lock_guard<std::mutex> io(index->ioMutex);
         record = GetBundleRecord();
         offset = m_offset;
@@ -590,17 +559,13 @@ std::vector<uint8_t> FileRecord::Read(Bundle* bundle) const {
 }
 
 std::shared_ptr<Bundle> Index::AcquireReadBundle(BundleRecord* record) {
-    // Read-only open from the factory (never write access: the running game and its
-    // patcher are not blocked). Call the factory directly (not TryGetBundle) so the real
-    // failure reason (sharing violation, missing file, ...) reaches the UI.
     std::shared_ptr<Bundle> bundle;
     // Custom bundles are the ones another Index or program rewrites (Smoother's Apply while
     // GGPK Explorer holds one, a second POEFixer): re-checked against their file per acquire.
-    const bool mayChange = record->GetPathBase().compare(0, std::char_traits<char>::length(CUSTOM_BUNDLE_BASE_PATH),
-                                                         CUSTOM_BUNDLE_BASE_PATH) == 0;
+    const bool mayChange = record->IsCustom();
     try {
         bundle = m_readCache.AcquireBundle(record, *m_factory, mayChange);
-    } catch (const std::exception& ex) {
+    } catch (const std::exception& ex) {   // its reason reaches the UI
         throw std::runtime_error("Failed to get bundle: " + record->GetPath()
                                  + " (" + std::string(ex.what()) + ")");
     }
@@ -610,12 +575,13 @@ std::shared_ptr<Bundle> Index::AcquireReadBundle(BundleRecord* record) {
 }
 
 std::shared_ptr<const DecodedChunk> Index::GetChunk(Bundle& bundle, const BundleRecord* record, int32_t chunk) {
-    if (auto hit = m_readCache.FindChunk(record, chunk, bundle.GetChunkDecodedSize(chunk))) {
+    if (auto hit = m_readCache.FindChunk(record, chunk, bundle.GetChunkDecodedSize(chunk), bundle.GetIdentity())) {
         m_readCache.CountChunkHit();
         return hit;
     }
     auto decoded = std::make_shared<DecodedChunk>();
     decoded->size = bundle.GetChunkDecodedSize(chunk);
+    decoded->source = bundle.GetIdentity();
     decoded->data.reset(new uint8_t[static_cast<size_t>(decoded->size)]);   // no zero-fill
     bundle.DecodeChunks(chunk, chunk + 1, decoded->data.get(), false);
     m_readCache.CountDecoded(1, static_cast<uint64_t>(decoded->size));
@@ -674,10 +640,6 @@ std::vector<uint8_t> Index::ReadFromBundle(BundleRecord* record, int32_t offset,
     }
     return result;
 }
-
-// ============================================================================
-// Batch read
-// ============================================================================
 
 namespace {
 
@@ -742,8 +704,8 @@ ReadFilesResult Index::ReadFiles(const std::vector<FileRecord*>& records, const 
         }
     };
 
-    // 1. Snapshot every record's location. (Files in the pending write buffer are routed to
-    //    the normal read path by the per-group check below, like files that move later.)
+    // 1. Snapshot every record's location. Files in the pending write buffer are sent to the
+    //    normal read path by the per-group check below, like files that move later.
     std::vector<BatchItem> items;
     std::vector<std::pair<size_t, std::string>> refused;
     items.reserve(records.size());
@@ -1026,7 +988,7 @@ ReadFilesResult Index::ReadFiles(const std::vector<FileRecord*>& records, const 
             for (unsigned t = 0; t < threads; ++t)
                 pool.emplace_back(worker);
         } catch (...) {
-            // Fewer threads than asked: the started ones (and this thread) finish the work.
+            // Fewer threads than asked: the started ones, or this one when none started, do the work.
             if (pool.empty())
                 worker();
         }
@@ -1062,9 +1024,7 @@ ReadFilesResult Index::ReadFiles(const std::vector<FileRecord*>& records, const 
     return result;
 }
 
-// ============================================================================
-// ReadCache
-// ============================================================================
+// ReadCache (ReadCache.h has no source file of its own).
 
 namespace {
 
@@ -1085,7 +1045,7 @@ std::shared_ptr<Bundle> ReadCache::AcquireBundle(BundleRecord* record, IBundleFa
             if (entry.validate) {
                 // Its file may have been rewritten by another Index or program since it was
                 // opened (a stale header and table would decode the new bytes with the old
-                // layout): checked on the handle, at most once per kRecheckInterval.
+                // layout): checked on the handle, at most once per recheck interval.
                 const int64_t now = SteadyTicks();
                 if (now - entry.checkedAt >= m_recheckTicks) {
                     current = entry.bundle->IsUnchangedOnDisk();
@@ -1108,33 +1068,28 @@ std::shared_ptr<Bundle> ReadCache::AcquireBundle(BundleRecord* record, IBundleFa
     std::lock_guard<std::mutex> lock(m_mutex);
     // Every bundle open updates the record's size from the fresh header (Save writes it).
     record->SetUncompressedSize(opened->GetUncompressedSize());
-    if (!opened->IsConcurrentReadable() || m_maxBundles == 0) {
-        // Not kept (a read-write stream is never shared between readers; no bundle cache):
-        // every acquire opens the file again, and chunks of an earlier open may be stale.
-        if (validate)
-            DropLocked(record);
-        return opened;
-    }
+    if (m_maxBundles == 0)
+        return opened;   // not kept: every acquire opens the file again
     auto it = m_bundles.find(record);
     if (it != m_bundles.end()) {
         m_bundleOrder.splice(m_bundleOrder.begin(), m_bundleOrder, it->second);
         return it->second->bundle;
     }
-    if (validate)
-        DropLocked(record);   // chunks decoded from an earlier open of a file that may have changed
     m_bundleOrder.push_front(BundleEntry{record, opened, validate, SteadyTicks()});
     m_bundles[record] = m_bundleOrder.begin();
     TrimLocked();
     return opened;
 }
 
-std::shared_ptr<const DecodedChunk> ReadCache::FindChunk(const BundleRecord* record, int32_t chunk, int32_t decodedSize) {
+std::shared_ptr<const DecodedChunk> ReadCache::FindChunk(const BundleRecord* record, int32_t chunk, int32_t decodedSize,
+                                                         const FileIdentity& source) {
     std::lock_guard<std::mutex> lock(m_mutex);
     auto it = m_chunks.find(ChunkKey{record, chunk});
     if (it == m_chunks.end())
         return nullptr;
-    if (it->second->second->size != decodedSize) {
-        // Decoded from an older layout of the bundle's file: never served.
+    if (it->second->second->size != decodedSize || !(it->second->second->source == source)) {
+        // Decoded from another version of the bundle's file (a reader that still held the
+        // replaced one may put its chunk after the new one was opened): never served.
         m_chunkBytes -= static_cast<size_t>(it->second->second->size);
         m_chunkOrder.erase(it->second);
         m_chunks.erase(it);
@@ -1231,7 +1186,6 @@ ReadCacheStats ReadCache::Stats() const {
     return s;
 }
 
-// FileRecord::Write implementation
 void FileRecord::Write(const std::vector<uint8_t>& newContent, bool saveIndex) {
     Write(newContent.data(), static_cast<int32_t>(newContent.size()), saveIndex);
 }
@@ -1243,47 +1197,28 @@ void FileRecord::Write(const uint8_t* data, int32_t size, bool saveIndex) {
     std::unique_lock<std::shared_mutex> storage(index->m_storageMutex);
     std::lock_guard<std::mutex> lock(index->ioMutex);
 
-    if (!index->m_bundleToWrite) {
-        int32_t originalSize = 0;
-        index->GetBundleToWrite(originalSize);
+    if (!index->m_bundleToWrite)
+        index->OpenBundleToWrite();
 
-        // Read existing data from the bundle being written to
-        if (originalSize > 0) {
-            auto existingData = index->m_bundleToWrite->ReadAll();
-            // Defense in depth: GetBundleToWrite() validates this, but the copy
-            // below is driven by two independent untrusted sources (index file
-            // records vs bundle header) — never read past the actual content
-            // (crash_506: 56MB assign from a 9MB bundle).
-            if (static_cast<size_t>(originalSize) > existingData.size())
-                throw std::runtime_error("Custom bundle "
-                    + index->m_bundleToWrite->GetRecord()->GetPath()
-                    + " is inconsistent with the index (contains "
-                    + std::to_string(existingData.size()) + " bytes, index expects "
-                    + std::to_string(originalSize)
-                    + "). Restore the game files and re-apply patches.");
-            index->m_writeBuffer.assign(existingData.begin(),
-                                         existingData.begin() + originalSize);
-        } else {
-            index->m_writeBuffer.clear();
+    auto& buffer = index->m_writeBuffer;
+    const size_t at = buffer.size();
+    if (size < 0 || at + static_cast<size_t>(size) > INT32_MAX)
+        throw std::runtime_error("The file is too large for a bundle");
+    BundleRecord* const oldBundle = GetBundleRecord();
+    const int32_t oldOffset = m_offset, oldSize = m_size;
+    buffer.insert(buffer.end(), data, data + size);
+    Redirect(index->m_bundleToWrite->GetRecord(), static_cast<int32_t>(at), size);
+
+    if (static_cast<int32_t>(buffer.size()) >= index->maxBundleSize) {
+        try {
+            // The bundle keeps the bytes the index on disk names, so that index stays valid.
+            index->ThrowIfChangedOnDisk();
+            index->SaveBundleToWrite();
+        } catch (...) {
+            Redirect(oldBundle, oldOffset, oldSize);
+            buffer.resize(at);
+            throw;
         }
-    }
-
-    // Redirect this file to the write buffer
-    Redirect(index->m_bundleToWrite->GetRecord(),
-             static_cast<int32_t>(index->m_writeBuffer.size()), size);
-
-    // Append data to write buffer
-    index->m_writeBuffer.insert(index->m_writeBuffer.end(), data, data + size);
-
-    // Check if bundle is full
-    if (static_cast<int32_t>(index->m_writeBuffer.size()) >= index->maxBundleSize) {
-        // The bundle's file is rewritten: drop what was read from it before.
-        index->m_readCache.InvalidateBundle(index->m_bundleToWrite->GetRecord());
-        ++index->m_storageGeneration;
-        index->m_bundleToWrite->Save(index->m_writeBuffer);
-        index->m_bundleToWriteOwned.reset();
-        index->m_bundleToWrite = nullptr;
-        index->m_writeBuffer.clear();
     }
 
     if (saveIndex)
@@ -1301,18 +1236,7 @@ void FileRecord::Redirect(BundleRecord* bundle, int32_t offset, int32_t size) {
     }
     m_offset = offset;
     m_size = size;
-}
-
-// BundleRecord::TryGetBundle implementation
-std::unique_ptr<Bundle> BundleRecord::TryGetBundle() const {
-    try {
-        return m_index->GetFactory()->GetBundle(const_cast<BundleRecord*>(this));
-    } catch (const std::exception& ex) {
-        Host::LogWarn("[GGPK] TryGetBundle(" + GetPath() + ") failed: " + ex.what());
-        return nullptr;
-    } catch (...) {
-        return nullptr;
-    }
+    bundle->GetIndex()->m_unsaved = true;
 }
 
 } // namespace GGPK

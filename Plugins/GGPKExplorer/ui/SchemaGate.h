@@ -1,4 +1,3 @@
-// Plugins/GGPKExplorer/ui/SchemaGate.h
 // Which content tabs wait for the DAT schema (game data the host installs, and may still be
 // downloading) and which reopen when a new one arrives. STL only: tests/UiLogicTests.cpp checks
 // it without ImGui.

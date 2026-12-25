@@ -1,50 +1,29 @@
 #pragma once
 
-#include <cstddef>
 #include <string>
 #include <vector>
 
 namespace GGPKExp { namespace Parsers {
 
-// ---------------------------------------------------------------------
-// One `key = value` line of a block body. Children are the lines indented
-// below it.
-// ---------------------------------------------------------------------
-struct AocRawNode {
-    std::string              key;
-    std::string              value;
-    std::vector<AocRawNode>  children;
-    std::size_t              sourceLine = 0;
-    std::string              sourceAocPath;  // filled during resolver merge
-};
-
-// ---------------------------------------------------------------------
-// A single top-level block (ClientAnimationController, SkinMesh, ...).
-// ---------------------------------------------------------------------
-struct AocBlock {
-    std::string              name;
-    std::vector<AocRawNode>  properties;
-    std::size_t              sourceLine = 0;
-    std::string              sourceAocPath;
-};
-
-// ---------------------------------------------------------------------
-// A fully parsed .aoc file (after parser, before resolver).
-// ---------------------------------------------------------------------
+// What the model view needs of one .ao file (.aoc in archives of the time before PoE2 1.0,
+// the same text): its parents and the model lines of its own blocks.
+//
+// `hasSkin` / `hasSkeleton` say that the file has the line at all: a file that sets it to an
+// empty text overrides its parents, a file without it inherits.
 struct AocFile {
-    int                          version = 0;
-    std::string                  extendsPath;   // raw string from "extends "..." "; "Metadata/Parent" = sentinel
-    std::vector<AocBlock>        blocks;
-    std::string                  sourcePath;    // GGPK path for provenance
+    std::vector<std::string> parents;       // every `extends "..."`, in file order
+    bool                     hasSkin = false;
+    std::string              skinPath;      // SkinMesh: skin (the .sm, possibly without the extension)
+    bool                     hasSkeleton = false;
+    std::string              skeletonPath;  // ClientAnimationController: skeleton (the .ast)
+    std::string              warning;       // the block structure is broken; empty = it is not
 };
 
-// ---------------------------------------------------------------------
-// After AocResolver: extends chain merged, provenance preserved per-item.
-// ---------------------------------------------------------------------
-struct AocDocument {
-    AocFile                      merged;
-    std::vector<std::string>     inheritanceChain;  // index 0 = leaf, last = oldest ancestor
-    std::vector<std::string>     warnings;          // resolver-level warnings (cycles, missing parents, depth exceeded)
+// The model an .ao names once its parents are followed. Empty paths when nothing names one.
+struct AocModelRefs {
+    std::string              skinPath;
+    std::string              skeletonPath;
+    std::vector<std::string> warnings;      // a missing or unreadable parent, broken blocks
 };
 
 }} // namespace GGPKExp::Parsers

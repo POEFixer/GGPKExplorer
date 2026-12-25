@@ -4,12 +4,7 @@
 
 namespace GGPKExp { namespace Animation { namespace MatrixMath {
 
-// Row-major 4x4 multiply: out = a * b where a, b are row-major and the
-// transform is applied as (vector) * (matrix) in row-vector convention.
-//
-//   out[i][j] = sum_k a[i][k] * b[k][j]
-//
-// Aliasing: out may NOT alias a or b. Caller is responsible.
+// out = a * b, row-major with row vectors. `out` must not be `a` or `b`.
 inline void Multiply4x4RowMajor(const float a[16], const float b[16], float out[16]) {
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
@@ -22,14 +17,7 @@ inline void Multiply4x4RowMajor(const float a[16], const float b[16], float out[
     }
 }
 
-// General 4x4 inverse via cofactor expansion (Gauss-Jordan would also work;
-// cofactors keep the routine branch-free and fixed-cost).
-//
-// Returns false if det is below epsilon (singular); in that case `out` is
-// untouched.
-//
-// Source: standard adjugate-over-determinant formula, transcribed from the
-// MESA / GLU implementation.
+// The adjugate over the determinant. False for a singular matrix (|det| < 1e-9), `out` untouched.
 inline bool Inverse4x4(const float m[16], float out[16]) {
     float inv[16];
 

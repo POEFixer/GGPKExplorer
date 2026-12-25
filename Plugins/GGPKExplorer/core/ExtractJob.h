@@ -1,17 +1,12 @@
-// Plugins/GGPKExplorer/core/ExtractJob.h
 // The extraction engine, without UI: files are read through the index's batch reader
-// (Index::ReadFiles: grouped by bundle, each run of neighbouring files decoded once, a few
-// workers), optionally converted on a small pool (Save As: DDS -> PNG, DAT -> JSON/CSV), and
-// written by a few writer threads (creating files is the cost now) fed through one
-// byte-bounded queue, so memory stays bounded whatever the selection: a file's bytes count
-// against the queue's bound until they are written (or converted and passed on), so the
-// files the writers hold are inside it too. Every output folder is created once (the
-// writers share one guarded set). Two items naming the same output file (case-insensitively)
-// are never written at once; the file ends up holding one of them, which one is not defined
-// (with several writers not necessarily the later item).
-// Output paths are wide (UTF-8 archive paths converted with CP_UTF8, never the ANSI code
-// page). A file that cannot be read, converted or written is counted and reported; it never
-// stops the job. No exception leaves a thread of the job.
+// (Index::ReadFiles), optionally converted on a small pool (Save As: DDS -> PNG, DAT -> JSON/CSV)
+// and written by a few writer threads. Byte-bounded queues between the stages keep memory bounded
+// whatever the selection: a file's bytes count until they are written (or converted and passed
+// on), so what the writers hold is inside the bound too.
+// Two items naming the same output file (case-insensitively) are never written at once; which of
+// them the file ends up holding is not defined.
+// A file that cannot be read, converted or written is counted and reported; it never stops the
+// job. No exception leaves a thread of the job.
 #pragma once
 #include <atomic>
 #include <cstdint>
@@ -40,7 +35,7 @@ public:
 
     enum class Outcome { Write, Skip, Fail };
 
-    /// Turns a file's bytes into the bytes to write (in place); `why` says why on Skip/Fail.
+    /// Turns a file's bytes into the bytes to write (in place); `why` is reported for Fail only.
     /// Runs on the convert pool, several calls at once: it must be thread-safe. An
     /// exception counts as Fail.
     using Converter = std::function<Outcome(const Item& item, std::vector<uint8_t>& bytes, std::string& why)>;
@@ -114,11 +109,11 @@ private:
 /// partial file. False with `error` (English, for the log) on failure.
 bool WriteWholeFile(const std::wstring& path, const uint8_t* data, size_t size, std::string& error);
 
-/// `utf8RelativePath` ('/'-separated) under `base`, '\' separated; a name Windows would not
-/// keep as one file name in that folder is refused (".", "..", ':' or '\', control
-/// characters, invalid UTF-8) with `why`. Empty segments are dropped (as Windows does).
-/// `replaceExtension` (when not empty) replaces the file name's extension. Long results get
-/// the \\?\ form (`base` must be absolute; ExtractJob makes it so).
+/// `utf8RelativePath` ('/'-separated) under `base`, '\' separated. Refused with `why`: names that
+/// could leave the folder or name something else than one file in it (".", "..", ':' or '\'), control
+/// characters, invalid UTF-8. Empty segments are dropped (as Windows does). `replaceExtension` (when
+/// not empty) replaces the file name's extension. Long results get the \\?\ form, which is valid
+/// only for an absolute `base` (ExtractJob makes it so).
 bool BuildOutputPath(const std::wstring& base, const std::string& utf8RelativePath,
                      const std::wstring& replaceExtension, std::wstring& out, std::string& why);
 

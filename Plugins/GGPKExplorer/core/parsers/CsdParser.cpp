@@ -11,9 +11,7 @@ namespace GGPKExp { namespace Parsers {
 
 namespace {
 
-// Decode UTF-16LE bytes to UTF-8. Handles the common BOM (0xFF 0xFE) and
-// assumes UTF-16LE when no BOM is present but every second byte is zero for
-// a reasonable prefix (typical for ASCII-heavy .csd files).
+// Skips a leading BOM (FF FE).
 std::string Utf16LeToUtf8(const uint8_t* data, size_t size) {
     size_t start = 0;
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE)
@@ -23,7 +21,6 @@ std::string Utf16LeToUtf8(const uint8_t* data, size_t size) {
     out.reserve(size / 2);
     for (size_t i = start; i + 1 < size; i += 2) {
         uint32_t cp = static_cast<uint32_t>(data[i]) | (static_cast<uint32_t>(data[i + 1]) << 8);
-        // Handle surrogate pair
         if (cp >= 0xD800 && cp <= 0xDBFF && i + 3 < size) {
             uint32_t low = static_cast<uint32_t>(data[i + 2]) | (static_cast<uint32_t>(data[i + 3]) << 8);
             if (low >= 0xDC00 && low <= 0xDFFF) {
@@ -50,12 +47,9 @@ std::string Utf16LeToUtf8(const uint8_t* data, size_t size) {
     return out;
 }
 
-// Heuristic: detect UTF-16LE by checking BOM or presence of zero bytes at
-// odd positions in the first chunk.
+// A BOM, or no BOM and more than half of the odd bytes of the first 64 are zero (ASCII-heavy text).
 bool LooksLikeUtf16Le(const uint8_t* data, size_t size) {
     if (size >= 2 && data[0] == 0xFF && data[1] == 0xFE) return true;
-    // Scan first 64 bytes for the typical UTF-16LE pattern (even-index bytes
-    // are ASCII, odd-index bytes are zero).
     size_t check = size < 64 ? size : 64;
     if (check < 4) return false;
     size_t zeroOdd = 0;
@@ -76,7 +70,6 @@ bool StartsWith(std::string_view s, std::string_view prefix) {
     return s.size() >= prefix.size() && std::memcmp(s.data(), prefix.data(), prefix.size()) == 0;
 }
 
-// Extract the first quoted segment ("...") from `s`. Returns empty on failure.
 std::string ExtractQuoted(std::string_view s) {
     size_t a = s.find('"');
     if (a == std::string::npos) return {};
@@ -85,7 +78,6 @@ std::string ExtractQuoted(std::string_view s) {
     return std::string(s.substr(a + 1, b - a - 1));
 }
 
-// Split `s` by whitespace into tokens.
 std::vector<std::string> SplitWs(std::string_view s) {
     std::vector<std::string> out;
     size_t i = 0;
@@ -98,20 +90,16 @@ std::vector<std::string> SplitWs(std::string_view s) {
     return out;
 }
 
-// Line-based parse over the decoded UTF-8 text. Grammar:
+// Grammar, line by line:
 //   description
-//     <N> <stat_id_1> [... <stat_id_N>]      // first line after description
-//     <variant_count>                         // starts default English block
-//     <condition?> # "<format>"               // capture into out["English"]
-//     lang "X"                                // switch target to out["X"]
+//     <N> <stat_id_1> [... <stat_id_N>]
+//     <variant_count>                         // the default block: English
+//     <condition> # "<format>"                // one line per variant
+//     lang "X"                                // the same for every other language
 //     <variant_count>
-//     <condition?> # "<format>"               // capture into out["X"]
-//     ...                                     // repeat per language
-//   description                               // next block
-//     ...
-// We capture only the FIRST format line per (stat_id, language) pair; this
-// intentionally ignores multi-variant conditional formats (pre-existing
-// lossy behavior — out of scope for this change).
+//     <condition> # "<format>"
+// Lossy on purpose: only the first line with a '#' and a quoted format counts per block and
+// language, and its condition is ignored. Every stat id of the block gets that whole format.
 void ParseDecodedCsdMultiLang(const std::string& text,
                               CsdMultiLangFormatMap& out,
                               std::vector<std::string>& outIncludes) {
@@ -122,7 +110,7 @@ void ParseDecodedCsdMultiLang(const std::string& text,
     Phase phase = Phase::Idle;
     std::vector<std::string> pendingIds;
     bool capturedFormat = false;
-    std::string activeLang = "English";   // default target before any `lang`
+    std::string activeLang = "English";
 
     auto resetDescription = [&]() {
         phase = Phase::Idle;
@@ -157,18 +145,12 @@ void ParseDecodedCsdMultiLang(const std::string& text,
         if (phase == Phase::Idle) continue;
 
         if (StartsWith(trimmed, "lang ")) {
-            // Switch active language and reset per-language capture state.
-            // Keep pendingIds (same stat_ids apply to every language in the
-            // block). Stay in AfterVariantCount phase so the next bare-int
-            // line is still treated as the new language's variant count.
+            // pendingIds and the phase stay: the ids are the same for every language of the block.
             std::string newLang = ExtractQuoted(trimmed);
             if (!newLang.empty()) {
                 activeLang = std::move(newLang);
             }
             capturedFormat = false;
-            // Phase: if we hadn't yet entered AfterVariantCount (e.g.,
-            // malformed file), keep whatever state we were in — the variant
-            // count/format handler below only runs in AfterVariantCount.
             continue;
         }
 
@@ -188,10 +170,9 @@ void ParseDecodedCsdMultiLang(const std::string& text,
         }
 
         if (phase == Phase::AfterVariantCount) {
-            // Variant count line is a bare integer. Skip and wait for format.
             bool allDigits = !trimmed.empty();
             for (char c : trimmed) if (!std::isdigit(static_cast<unsigned char>(c))) { allDigits = false; break; }
-            if (allDigits) continue;
+            if (allDigits) continue;   // the variant count
 
             if (capturedFormat) continue;
 
@@ -203,8 +184,6 @@ void ParseDecodedCsdMultiLang(const std::string& text,
 
             CsdFormatMap& langMap = out[activeLang];
             for (const auto& id : pendingIds) {
-                // Later files merged into the same map override earlier ones
-                // (operator[] assignment).
                 langMap[id] = fmt;
             }
             capturedFormat = true;
@@ -229,21 +208,6 @@ void ParseCsdMultiLang(const uint8_t* data,
         text.assign(reinterpret_cast<const char*>(data + start), size - start);
     }
     ParseDecodedCsdMultiLang(text, out, outIncludes);
-}
-
-void ParseCsd(const uint8_t* data,
-              size_t size,
-              CsdFormatMap& out,
-              std::vector<std::string>& outIncludes) {
-    // Back-compat wrapper: returns only the English default block.
-    CsdMultiLangFormatMap multi;
-    ParseCsdMultiLang(data, size, multi, outIncludes);
-    auto it = multi.find("English");
-    if (it == multi.end()) return;
-    // Merge into caller's out (preserves accumulate-across-files semantics).
-    for (auto& [id, fmt] : it->second) {
-        out[id] = std::move(fmt);
-    }
 }
 
 }} // namespace GGPKExp::Parsers

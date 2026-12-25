@@ -1,18 +1,21 @@
 #include "KeyframeDecoder.h"
 
-// Reuse the plugin's bundled Oodle wrapper (already linked for GGPK bundle decompression).
 #include "../../lib/ggpk/Oodle.h"
 
-#include <cstring>
+#include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <new>
 
 namespace GGPKExp { namespace Animation {
 
 namespace {
 
-// Per-bone header fixed-size portion (pre-array counts). Matches BONES.md §5.3.
-constexpr std::size_t kPerBoneHeaderV9  = 29; // version <= 9
-constexpr std::size_t kPerBoneHeaderV10 = 33; // version >= 10 (includes extra_float)
+// The header of one record: flags, callbackArg and six counts, from version 10 on one more
+// number.
+constexpr std::size_t kPerBoneHeaderV9  = 29;
+constexpr std::size_t kPerBoneHeaderV10 = 33;
 
 constexpr std::size_t kStrideA = 16;
 constexpr std::size_t kStrideB = 20;
@@ -34,27 +37,35 @@ bool ReadAt(const uint8_t* base, std::size_t& cursor, std::size_t limit, T& out)
 bool KeyframeDecoder::DecodeBlobIfNeeded(const Parsers::AstSkeleton& skel,
                                         std::string* warning) {
     if (m_blobReady) return true;
-    if (m_oodleAttempted) return false;   // don't retry after failure
+    if (m_oodleAttempted) return false;
     m_oodleAttempted = true;
 
-    // Version <= 7: no Oodle; reads from rawInlineKeyframeBytes.
+    if (skel.version < 5) {
+        if (warning) *warning = "clips of format version " + std::to_string(skel.version) +
+                                " are not supported (encoded rotation keys)";
+        return false;
+    }
     if (skel.version <= 7) {
-        if (skel.rawInlineKeyframeBytes.empty()) {
-            if (warning) *warning = "v<=7 keyframes missing rawInlineKeyframeBytes field";
-            return false;
-        }
-        m_blob = skel.rawInlineKeyframeBytes;
         m_blobReady = true;
         return true;
     }
 
-    // Version >= 8: Oodle decompress the tail blob.
     if (skel.animationTail.compressedChunk.empty() ||
         skel.animationTail.sizeUncompressedTotal == 0) {
-        // No animations / already empty tail — legitimate "no-anim" case.
+        // No clips.
         m_blob.clear();
         m_blobReady = true;
         return true;
+    }
+
+    // The blob is the clips' keyframes one after another. A size that says something else is
+    // a damaged file: refused before it sizes a buffer.
+    uint64_t clipBytes = 0;
+    for (const auto& anim : skel.animations) clipBytes += anim.dataSize;
+    if (clipBytes != skel.animationTail.sizeUncompressedTotal) {
+        if (warning) *warning = "the keyframe data is " + std::to_string(skel.animationTail.sizeUncompressedTotal) +
+                                " bytes, the clips need " + std::to_string(clipBytes);
+        return false;
     }
 
     if (!GGPK::Oodle::IsLoaded()) {
@@ -64,11 +75,16 @@ bool KeyframeDecoder::DecodeBlobIfNeeded(const Parsers::AstSkeleton& skel,
 
     GGPK::Oodle::Settings settings{};
     settings.chunkSize = 256 * 1024;
-    settings.compressor = GGPK::Oodle::Compressor::Leviathan;  // Sprint 1 Task 2 confirms
+    settings.compressor = GGPK::Oodle::Compressor::Leviathan;  // for packing only: unpacking takes any
     settings.enableCompressing = false;
     GGPK::Oodle::Initialize(settings);
 
-    m_blob.resize(skel.animationTail.sizeUncompressedTotal);
+    try {
+        m_blob.resize(skel.animationTail.sizeUncompressedTotal);
+    } catch (const std::bad_alloc&) {
+        if (warning) *warning = "no memory for " + std::to_string(clipBytes / (1024 * 1024)) + " MB of keyframes";
+        return false;
+    }
     intptr_t written = GGPK::Oodle::Decompress(
         skel.animationTail.compressedChunk.data(),
         static_cast<intptr_t>(skel.animationTail.compressedChunk.size()),
@@ -108,52 +124,40 @@ bool KeyframeDecoder::ParseAnimation(const Parsers::AstSkeleton& skel,
 
     const auto& anim = skel.animations[animIndex];
     out.name         = anim.name;
-    out.name2        = anim.name2;
+    out.baseName     = anim.name2;
+    out.isDelta      = anim.compressed == 1 && !anim.name2.empty();
     out.playbackType = anim.playbackType;
-    out.fps          = anim.fps;
-    out.compressed   = anim.compressed;
+    out.fps          = anim.fps != 0 ? anim.fps : 30;
     out.tracks.reserve(anim.animBoneCount);
 
-    // Cursor into blob: for v>=8, offset into decompressed blob;
-    // for v<=7, offset into rawInlineKeyframeBytes (currently the whole
-    // animation section — ParseAnimation re-skips headers).
-    //
-    // Phase 4.2 MVP: v>=8 path only (modern POE2 ships v12). v<=7
-    // implementation deferred to a future task; warn if encountered.
-    if (skel.version <= 7) {
-        if (warning) *warning = "v<=7 keyframe parse not implemented in Phase 4.2";
-        return false;
-    }
-
+    const std::vector<uint8_t>& blob = skel.version <= 7 ? skel.rawInlineKeyframeBytes : m_blob;
     const std::size_t start  = anim.dataOffset;
     const std::size_t length = anim.dataSize;
-    if (start + length > m_blob.size()) {
+    if (start + length > blob.size()) {
         if (warning) *warning = "anim dataOffset+dataSize exceeds blob bounds";
         return false;
     }
 
     std::size_t cursor = start;
     const std::size_t limit  = start + length;
-    const uint8_t*   base    = m_blob.data();
+    const uint8_t*   base    = blob.data();
 
     for (std::size_t b = 0; b < anim.animBoneCount; ++b) {
         BoneTrack track;
+        bool isBone = true;
         std::string boneWarn;
-        if (!ParseBoneTrack(base, cursor, limit, skel.version, track, &boneWarn)) {
+        if (!ParseTrack(base, cursor, limit, skel.version, static_cast<float>(out.fps),
+                        track, isBone, &boneWarn)) {
             char buf[256];
             std::snprintf(buf, sizeof(buf),
                           "bone %zu/%u parse failed: %s",
                           b, (unsigned)anim.animBoneCount, boneWarn.c_str());
             out.warnings.emplace_back(buf);
-            break;  // lenient: stop this clip, keep what we have
+            break;
         }
-        out.tracks.push_back(std::move(track));
+        if (isBone) out.tracks.push_back(std::move(track));
     }
 
-    // Cursor-consumption invariant check. Runs FIRST so it is not suppressed
-    // by the attachment-rig warning we may push below — the two conditions
-    // are independent (attachment-rig OOR is not a parse error: tracks parsed
-    // fine, cursor SHOULD still reach limit).
     if (cursor != limit && out.warnings.empty()) {
         char buf[256];
         std::snprintf(buf, sizeof(buf),
@@ -162,38 +166,27 @@ bool KeyframeDecoder::ParseAnimation(const Parsers::AstSkeleton& skel,
         out.warnings.emplace_back(buf);
     }
 
-    // Attachment-rig handling: tracks whose callbackArg indexed beyond the
-    // actual skeleton bone count are kept parsed (so the cursor advances
-    // correctly for the next track), but PoseInterpolator::Sample already
-    // skips them when writing poses. Count and warn so UI surfaces it.
-    std::size_t outOfRange = 0;
+    const auto extend = [&out](const auto& keys) {
+        for (const auto& k : keys)
+            if (k.time > out.duration && std::isfinite(k.time)) out.duration = k.time;
+    };
     for (const auto& tr : out.tracks) {
-        if (tr.boneIndex >= skel.bones.size()) ++outOfRange;
-    }
-    if (outOfRange > 0) {
-        char buf[192];
-        std::snprintf(buf, sizeof(buf),
-                      "attachment rig: %zu/%zu tracks skipped (animBoneCount > bones.size)",
-                      outOfRange, out.tracks.size());
-        out.warnings.emplace_back(buf);
-    }
-
-    // Compute duration as max keyTime across all tracks.
-    for (const auto& tr : out.tracks) {
-        for (const auto& k : tr.translation) if (k.time > out.duration) out.duration = k.time;
-        for (const auto& k : tr.rotation)    if (k.time > out.duration) out.duration = k.time;
-        for (const auto& k : tr.scale)       if (k.time > out.duration) out.duration = k.time;
+        extend(tr.translation);
+        extend(tr.rotation);
+        extend(tr.scale);
     }
 
     return true;
 }
 
-bool KeyframeDecoder::ParseBoneTrack(const uint8_t* base,
-                                    std::size_t& cursor,
-                                    std::size_t limit,
-                                    uint8_t version,
-                                    BoneTrack& out,
-                                    std::string* warn) {
+bool KeyframeDecoder::ParseTrack(const uint8_t* base,
+                                 std::size_t& cursor,
+                                 std::size_t limit,
+                                 uint8_t version,
+                                 float fps,
+                                 BoneTrack& out,
+                                 bool& isBone,
+                                 std::string* warn) {
     const std::size_t headerSize = (version >= 10) ? kPerBoneHeaderV10 : kPerBoneHeaderV9;
     if (cursor + headerSize > limit) {
         if (warn) *warn = "per-bone header truncated";
@@ -212,14 +205,9 @@ bool KeyframeDecoder::ParseBoneTrack(const uint8_t* base,
     ReadAt(base, cursor, limit, cf);
     if (version >= 10) {
         uint32_t extra_float;
-        ReadAt(base, cursor, limit, extra_float);   // per-track end-time (Addendum B §B.6)
+        ReadAt(base, cursor, limit, extra_float);   // not the clip's length: it equals it in 1 of 79,052 clips
         (void)extra_float;
     }
-
-    // callbackArg -> bone index mapping per BONES.md §5.3.
-    // Phase 4.2 default (direct-index interpretation, confirmed in Sprint 1 Task 3.4).
-    // If Sprint 1 proved sub-table mapping, replace line below with sub-table lookup.
-    out.boneIndex = static_cast<uint16_t>(callbackArg & 0xFFFF);
 
     const std::size_t needed =
           static_cast<std::size_t>(ca) * kStrideA
@@ -233,71 +221,55 @@ bool KeyframeDecoder::ParseBoneTrack(const uint8_t* base,
         return false;
     }
 
-    // Channel mapping (verified 2026-04-14 by dumping witch attack1_2hsword with
-    // the AnimDump dev tool, since removed):
-    //   A (16 B) = SCALE      keyframes (time + xyz)
-    //   B (20 B) = ROTATION   keyframes (time + xyzw quaternion) - both static and curve
-    //   C (16 B) = TRANSLATION keyframes (time + xyz)
-    //   D, E, F  = unused for character animations (always 0 in observed data).
-    // The earlier "A=translation, B=static-only, D=compressed rotation" layout was
-    // a pre-RE hypothesis from Sprint 1; per-bone count dump shows cD=0 always.
+    // flags 0: the track of bone `callbackArg`. Anything else (1 in every shipped file) is the
+    // track of the file's aux record `callbackArg`; taken for a bone it moves the root by
+    // hundreds of units.
+    isBone = (flagsByte == 0);
+    if (!isBone) {
+        cursor += needed;
+        return true;
+    }
+    out.boneIndex = static_cast<uint16_t>((std::min)(callbackArg, uint32_t{0xFFFF}));
 
-    // Array A (16 B) — SCALE.
+    // The arrays, as the shipped clips show (24.12.2026; every B key is a unit quaternion):
+    //   A scale, B rotation (xyzw), C translation; key times are frames.
+    //   F one number per key in its third float, 0 to about 1.3 like an opacity, on bones of
+    //     effect meshes whose flag byte is 1 (from version 8 on). Not shown.
+    //   D and E are used by aux records alone.
+
     out.scale.reserve(ca);
     for (uint32_t i = 0; i < ca; ++i) {
         KeyS k;
         std::memcpy(&k.time,  base + cursor, 4);
+        k.time /= fps;
         std::memcpy(k.value,  base + cursor + 4, 12);
         cursor += kStrideA;
         out.scale.push_back(k);
     }
 
-    // Array B (20 B) — ROTATION (full xyzw quaternion per keyframe).
     out.rotation.reserve(cb);
     for (uint32_t i = 0; i < cb; ++i) {
         KeyR k;
         std::memcpy(&k.time,  base + cursor, 4);
+        k.time /= fps;
         std::memcpy(k.value,  base + cursor + 4, 16);
         cursor += kStrideB;
         out.rotation.push_back(k);
     }
 
-    // Array C (16 B) — TRANSLATION.
     out.translation.reserve(cc);
     for (uint32_t i = 0; i < cc; ++i) {
         KeyT k;
         std::memcpy(&k.time,  base + cursor, 4);
+        k.time /= fps;
         std::memcpy(k.value,  base + cursor + 4, 12);
         cursor += kStrideC;
         out.translation.push_back(k);
     }
 
-    // Arrays D/E/F — always empty for character animations. Skip bytes.
     cursor += static_cast<std::size_t>(cd) * kStrideD;
     cursor += static_cast<std::size_t>(ce) * kStrideE;
     cursor += static_cast<std::size_t>(cf) * kStrideF;
-
-    // flagsByte stored for diagnostics; sampling decision is per-channel based
-    // on keyframe count (1 = constant, >1 = curve, 0 = bind-pose default).
-    out.hasStaticPose = (flagsByte == 0);
-
-    // Static fallbacks: index 0 of each populated array.
-    if (!out.translation.empty()) {
-        out.staticT[0] = out.translation[0].value[0];
-        out.staticT[1] = out.translation[0].value[1];
-        out.staticT[2] = out.translation[0].value[2];
-    }
-    if (!out.rotation.empty()) {
-        out.staticR[0] = out.rotation[0].value[0];
-        out.staticR[1] = out.rotation[0].value[1];
-        out.staticR[2] = out.rotation[0].value[2];
-        out.staticR[3] = out.rotation[0].value[3];
-    }
-    if (!out.scale.empty()) {
-        out.staticS[0] = out.scale[0].value[0];
-        out.staticS[1] = out.scale[0].value[1];
-        out.staticS[2] = out.scale[0].value[2];
-    }
 
     return true;
 }

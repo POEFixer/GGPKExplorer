@@ -58,9 +58,7 @@ std::size_t PoseInterpolator::FindKeyIndexForward(const KeyArr& keys,
     if (keys.empty()) return 0;
     if (hint >= keys.size()) hint = 0;
 
-    // Advance hint forward while next key is still before t.
     while (hint + 1 < keys.size() && keys[hint + 1].time <= t) ++hint;
-    // If t is before hint, walk backward (covers scrub).
     while (hint > 0 && keys[hint].time > t) --hint;
     return hint;
 }
@@ -83,6 +81,50 @@ float ComputeLerpU(const KeyArr& keys, std::size_t i, float t) {
 
 } // anonymous namespace
 
+PoseInterpolator::BoneTRS PoseInterpolator::SampleTrack(const BoneTrack& track, float t,
+                                                        TrackIndexCache& c) {
+    // A channel without keys stays the identity; one key is a constant.
+    BoneTRS out;
+    if (!track.translation.empty()) {
+        std::size_t i = FindKeyIndexForward(track.translation, t, c.lastT);
+        c.lastT = i;
+        if (i + 1 >= track.translation.size()) {
+            std::memcpy(out.t, track.translation[i].value, sizeof(out.t));
+        } else {
+            float u = ComputeLerpU(track.translation, i, t);
+            Lerp3(track.translation[i].value, track.translation[i+1].value, u, out.t);
+        }
+    }
+    if (!track.rotation.empty()) {
+        std::size_t i = FindKeyIndexForward(track.rotation, t, c.lastR);
+        c.lastR = i;
+        if (i + 1 >= track.rotation.size()) {
+            std::memcpy(out.r, track.rotation[i].value, sizeof(out.r));
+        } else {
+            float u = ComputeLerpU(track.rotation, i, t);
+            SlerpQuat(track.rotation[i].value, track.rotation[i+1].value, u, out.r);
+        }
+    }
+    if (!track.scale.empty()) {
+        std::size_t i = FindKeyIndexForward(track.scale, t, c.lastS);
+        c.lastS = i;
+        if (i + 1 >= track.scale.size()) {
+            std::memcpy(out.s, track.scale[i].value, sizeof(out.s));
+        } else {
+            float u = ComputeLerpU(track.scale, i, t);
+            Lerp3(track.scale[i].value, track.scale[i+1].value, u, out.s);
+        }
+    }
+
+    // NaN and Inf from a damaged file become the identity, without a warning: it would come every
+    // frame. A scale of zero stays: clips hide a part by it, and only bind matrices are ever
+    // inverted.
+    for (float& v : out.t) if (!std::isfinite(v)) v = 0.0f;
+    for (int i = 0; i < 4; ++i) if (!std::isfinite(out.r[i])) out.r[i] = (i == 3 ? 1.0f : 0.0f);
+    for (float& v : out.s) if (!std::isfinite(v)) v = 1.0f;
+    return out;
+}
+
 void PoseInterpolator::Sample(const AnimationClip& clip,
                               float t,
                               std::vector<BonePose>& poses,
@@ -91,72 +133,54 @@ void PoseInterpolator::Sample(const AnimationClip& clip,
 
     for (std::size_t ti = 0; ti < clip.tracks.size(); ++ti) {
         const auto& track = clip.tracks[ti];
-        if (track.boneIndex >= poses.size()) continue;     // out-of-range (attachment rig)
-
-        float T[3] = {0,0,0};
-        float R[4] = {0,0,0,1};
-        float S[3] = {1,1,1};
-
-        // Per-channel sampling: use whatever keyframes are present. Empty arrays
-        // leave T/R/S at default (bind-pose identity). Single-keyframe arrays
-        // produce a constant value. Multi-keyframe arrays interpolate.
-        // `hasStaticPose` is informational only; the sampling decision is
-        // count-based (verified by dumping witch attack1_2hsword with the
-        // AnimDump dev tool, since removed).
-        auto& c = cache[ti];
-
-        if (!track.translation.empty()) {
-            std::size_t i = FindKeyIndexForward(track.translation, t, c.lastT);
-            c.lastT = i;
-            if (i + 1 >= track.translation.size()) {
-                std::memcpy(T, track.translation[i].value, sizeof(T));
-            } else {
-                float u = ComputeLerpU(track.translation, i, t);
-                Lerp3(track.translation[i].value, track.translation[i+1].value, u, T);
-            }
-        }
-        if (!track.rotation.empty()) {
-            std::size_t i = FindKeyIndexForward(track.rotation, t, c.lastR);
-            c.lastR = i;
-            if (i + 1 >= track.rotation.size()) {
-                std::memcpy(R, track.rotation[i].value, sizeof(R));
-            } else {
-                float u = ComputeLerpU(track.rotation, i, t);
-                SlerpQuat(track.rotation[i].value, track.rotation[i+1].value, u, R);
-            }
-        }
-        if (!track.scale.empty()) {
-            std::size_t i = FindKeyIndexForward(track.scale, t, c.lastS);
-            c.lastS = i;
-            if (i + 1 >= track.scale.size()) {
-                std::memcpy(S, track.scale[i].value, sizeof(S));
-            } else {
-                float u = ComputeLerpU(track.scale, i, t);
-                Lerp3(track.scale[i].value, track.scale[i+1].value, u, S);
-            }
-        }
-
-        // NaN/Inf sanitisation (spec §10). Silent per-bone clamp — per-bone
-        // warnings would flood the log if an upstream float edge case poisons
-        // many frames. Replace NaN/Inf with safe identity values; guard
-        // near-zero scale to prevent geometry collapse.
-        auto sanitize3 = [](float v[3], float fallback) {
-            for (int i = 0; i < 3; ++i) if (!std::isfinite(v[i])) v[i] = fallback;
-        };
-        auto sanitize4 = [](float v[4]) {
-            for (int i = 0; i < 4; ++i) if (!std::isfinite(v[i])) v[i] = (i == 3 ? 1.0f : 0.0f);
-        };
-        sanitize3(T, 0.0f);
-        sanitize4(R);
-        sanitize3(S, 1.0f);
-        // Near-zero scale collapses geometry to a point — substitute 1.0.
-        for (int i = 0; i < 3; ++i) if (std::fabs(S[i]) < 1e-6f) S[i] = 1.0f;
-
-        ComposeTRS(T, R, S, poses[track.boneIndex].local);
+        if (track.boneIndex >= poses.size()) continue;
+        const BoneTRS b = SampleTrack(track, t, cache[ti]);
+        ComposeTRS(b.t, b.r, b.s, poses[track.boneIndex].local);
     }
 }
 
-// Explicit template instantiation for the KeyArr types we need.
+void PoseInterpolator::SampleDelta(const AnimationClip& base,
+                                   const AnimationClip& delta,
+                                   float t,
+                                   std::vector<BonePose>& poses,
+                                   std::vector<TrackIndexCache>& baseCache,
+                                   std::vector<TrackIndexCache>& deltaCache) {
+    if (baseCache.size() < base.tracks.size())   baseCache.resize(base.tracks.size());
+    if (deltaCache.size() < delta.tracks.size()) deltaCache.resize(delta.tracks.size());
+
+    // The base pose, bone by bone; its own length can differ from the delta clip's: it
+    // holds its last pose.
+    const float baseTime = (std::min)(t, base.duration);
+    m_basePose.assign(poses.size(), {});
+    for (std::size_t ti = 0; ti < base.tracks.size(); ++ti) {
+        const auto& track = base.tracks[ti];
+        if (track.boneIndex >= poses.size()) continue;
+        m_basePose[track.boneIndex] = { SampleTrack(track, baseTime, baseCache[ti]), true };
+    }
+
+    for (std::size_t ti = 0; ti < delta.tracks.size(); ++ti) {
+        const auto& track = delta.tracks[ti];
+        if (track.boneIndex >= poses.size() || !m_basePose[track.boneIndex].sampled) continue;
+        BoneTRS& b = m_basePose[track.boneIndex].trs;
+        const BoneTRS d = SampleTrack(track, t, deltaCache[ti]);
+        for (int i = 0; i < 3; ++i) b.t[i] += d.t[i];
+        for (int i = 0; i < 3; ++i) b.s[i] *= d.s[i];
+        // The difference turns the bone first, the base after it: base x delta.
+        const float r[4] = {
+            b.r[3]*d.r[0] + b.r[0]*d.r[3] + b.r[1]*d.r[2] - b.r[2]*d.r[1],
+            b.r[3]*d.r[1] - b.r[0]*d.r[2] + b.r[1]*d.r[3] + b.r[2]*d.r[0],
+            b.r[3]*d.r[2] + b.r[0]*d.r[1] - b.r[1]*d.r[0] + b.r[2]*d.r[3],
+            b.r[3]*d.r[3] - b.r[0]*d.r[0] - b.r[1]*d.r[1] - b.r[2]*d.r[2],
+        };
+        std::memcpy(b.r, r, sizeof(r));
+    }
+
+    for (std::size_t i = 0; i < poses.size(); ++i) {
+        const auto& b = m_basePose[i];
+        if (b.sampled) ComposeTRS(b.trs.t, b.trs.r, b.trs.s, poses[i].local);
+    }
+}
+
 template std::size_t PoseInterpolator::FindKeyIndexForward<std::vector<KeyT>>(
     const std::vector<KeyT>&, float, std::size_t);
 template std::size_t PoseInterpolator::FindKeyIndexForward<std::vector<KeyR>>(

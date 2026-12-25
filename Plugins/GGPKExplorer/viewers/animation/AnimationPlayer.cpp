@@ -1,6 +1,5 @@
 #include "AnimationPlayer.h"
 #include "AnimationDefaults.h"
-#include "MatrixMath.h"
 
 #include <algorithm>
 #include <cmath>
@@ -19,8 +18,6 @@ void AnimationPlayer::AttachSkeleton(const Parsers::AstSkeleton* skel) {
     m_clips.resize(skel->animations.size());
     m_clipParsed.assign(skel->animations.size(), false);
 
-    // Select default animation: prefer exact "idle", then prefix "idle", else first.
-    // Does NOT auto-play; user initiates playback manually.
     const std::size_t idx = PickDefaultAnimIndex(m_animNames);
     if (idx != static_cast<std::size_t>(-1)) {
         SelectAnimation(idx);
@@ -37,14 +34,32 @@ void AnimationPlayer::Reset() {
     m_warnings.clear();
 
     m_animIndex = -1;
+    m_baseIndex = -1;
+    m_posedClip = -1;
     m_time      = 0.0f;
     m_playing   = false;
-    // Preserve user's chosen speed across model reload so the speed combo
-    // doesn't snap back to its default.
     m_speed     = m_defaultSpeed;
 
     m_pose.clear();
-    m_kfCache.clear();
+    ResetSampling();
+}
+
+const AnimationClip* AnimationPlayer::SelectedClip() const {
+    if (m_animIndex < 0 || static_cast<std::size_t>(m_animIndex) >= m_clips.size()) return nullptr;
+    return &m_clips[static_cast<std::size_t>(m_animIndex)];
+}
+
+void AnimationPlayer::EnsureParsed(std::size_t animIndex) {
+    if (m_clipParsed[animIndex]) return;
+    m_clipParsed[animIndex] = true;
+
+    AnimationClip& clip = m_clips[animIndex];
+    std::string warn;
+    // On failure the partial clip is kept: it can still be selected.
+    if (!m_decoder.ParseAnimation(*m_skeleton, animIndex, clip, &warn) && !warn.empty())
+        m_warnings.push_back("parse: " + warn);
+    for (const auto& w : clip.warnings)
+        m_warnings.push_back(clip.name + ": " + w);
 }
 
 void AnimationPlayer::SelectAnimation(std::size_t animIndex) {
@@ -57,40 +72,38 @@ void AnimationPlayer::SelectAnimation(std::size_t animIndex) {
         return;
     }
 
-    if (!m_clipParsed[animIndex]) {
-        std::string pwarn;
-        if (!m_decoder.ParseAnimation(*m_skeleton, animIndex, m_clips[animIndex], &pwarn)) {
-            if (!pwarn.empty()) m_warnings.push_back("parse: " + pwarn);
-            // Keep whatever partial clip we got; still allow selection.
-        }
-        m_clipParsed[animIndex] = true;
-        for (const auto& w : m_clips[animIndex].warnings)
-            m_warnings.push_back(m_clips[animIndex].name + ": " + w);
+    EnsureParsed(animIndex);
 
-        // Detect derived animation (compressed=1 + name2 present) and warn:
-        // it is parsed best-effort, without a delta decode against its base.
-        const auto& clipRef = m_clips[animIndex];
-        if (clipRef.compressed == 1 && !clipRef.name2.empty()) {
-            m_warnings.push_back("derived animation: '" + clipRef.name +
-                                 "' references base '" + clipRef.name2 +
-                                 "' (no delta decode)");
+    int baseIndex = -1;
+    if (m_clips[animIndex].isDelta) {
+        const std::string& baseName = m_clips[animIndex].baseName;
+        const auto it = std::find(m_animNames.begin(), m_animNames.end(), baseName);
+        if (it != m_animNames.end()) {
+            const auto base = static_cast<std::size_t>(it - m_animNames.begin());
+            EnsureParsed(base);
+            if (!m_clips[base].isDelta) baseIndex = static_cast<int>(base);
+        }
+        if (baseIndex < 0) {
+            const std::string w = "'" + m_animNames[animIndex] + "' changes the clip '" + baseName +
+                                  "', which this skeleton does not have: it cannot be shown";
+            if (std::find(m_warnings.begin(), m_warnings.end(), w) == m_warnings.end())
+                m_warnings.push_back(w);
         }
     }
 
     m_animIndex = static_cast<int>(animIndex);
+    m_baseIndex = baseIndex;
     m_time      = 0.0f;
-    m_kfCache.clear();
+    ResetSampling();
 }
 
 void AnimationPlayer::Play() {
-    if (m_animIndex >= 0 && static_cast<std::size_t>(m_animIndex) < m_clips.size()) {
-        const auto& clip = m_clips[static_cast<std::size_t>(m_animIndex)];
-        // Non-looping clips pin the playhead at clip.duration and stop when
-        // they finish. A naked flip of m_playing back to true would immediately
-        // re-pause. Rewind to 0 so the user gets a fresh playback.
-        if (clip.playbackType == 'o' && m_time >= clip.duration) {
+    if (const AnimationClip* clip = SelectedClip()) {
+        // A clip that plays once stands at its end when it is done: from there it
+        // starts over (m_playing alone would only be cleared again).
+        if (clip->playbackType != 'l' && m_time >= clip->duration) {
             m_time = 0.0f;
-            m_kfCache.clear();   // drop stale forward-scan cursors
+            ResetSampling();
         }
     }
     m_playing = true;
@@ -99,64 +112,64 @@ void AnimationPlayer::Play() {
 void AnimationPlayer::SeekSeconds(float t) {
     m_playing = false;
     float clamped = std::max(0.0f, t);
-    if (m_animIndex >= 0 && static_cast<std::size_t>(m_animIndex) < m_clips.size()) {
-        const float dur = m_clips[static_cast<std::size_t>(m_animIndex)].duration;
-        if (dur > 0.0f) clamped = std::min(clamped, dur);
+    if (const AnimationClip* clip = SelectedClip()) {
+        if (clip->duration > 0.0f) clamped = std::min(clamped, clip->duration);
     }
     m_time = clamped;
-    m_kfCache.clear();
+    ResetSampling();
 }
 
 void AnimationPlayer::Tick(float dt) {
     if (!m_playing) return;
-    if (m_animIndex < 0) return;
-    if (static_cast<std::size_t>(m_animIndex) >= m_clips.size()) return;
+    const AnimationClip* clip = SelectedClip();
+    if (!clip) return;
 
-    // Spike guard (tab unfocus): clamp absurdly large dt so a multi-second
-    // stall doesn't fast-forward the animation by that much. 10 s ceiling is
-    // large enough that legitimate Tick calls (incl. test harness up to 1.5 s)
-    // pass through unchanged.
-    const float dtClamped = std::min(dt, 10.0f);
+    // One pose, no playhead to move: shown until the user pauses it.
+    if (clip->duration <= 0.0f) {
+        m_time = 0.0f;
+        return;
+    }
 
-    const auto& clip = m_clips[static_cast<std::size_t>(m_animIndex)];
-    m_time += dtClamped * m_speed;
+    // A stall (the tab out of sight) moves the clip by 10 s at most.
+    m_time += std::min(dt, 10.0f) * m_speed;
 
-    switch (clip.playbackType) {
-        case 'l':
-            if (clip.duration > 0.0f) {
-                m_time = std::fmod(m_time, clip.duration);
-                if (m_time < 0.0f) m_time += clip.duration;
-            }
-            break;
-        case 'o':
-            if (m_time >= clip.duration) {
-                m_time    = clip.duration;
-                m_playing = false;
-            }
-            break;
-        case 'n':
-        default:
-            m_time = std::clamp(m_time, 0.0f, clip.duration);
-            break;
+    if (clip->playbackType == 'l') {
+        m_time = std::fmod(m_time, clip->duration);
+    } else if (m_time >= clip->duration) {
+        m_time    = clip->duration;
+        m_playing = false;
     }
 }
 
-void AnimationPlayer::ApplyFrame(Parsers::ResolvedSkeleton& skel) {
-    if (m_animIndex < 0) return;
-    if (static_cast<std::size_t>(m_animIndex) >= m_clips.size()) return;
+bool AnimationPlayer::UpdatePose(Parsers::ResolvedSkeleton& skel) {
+    if (!m_skeleton || m_skeleton->bones.size() != skel.bones.size()) return false;
 
-    // Seed from the skeleton's current local transforms: bones the clip does
-    // not animate keep them.
-    m_pose.resize(skel.bones.size());
-    for (std::size_t i = 0; i < skel.bones.size(); ++i)
-        std::memcpy(m_pose[i].local, skel.bones[i].localTransform, sizeof(float) * 16);
-    m_interpolator.Sample(m_clips[static_cast<std::size_t>(m_animIndex)], m_time,
-                          m_pose, m_kfCache);
+    const AnimationClip* clip = SelectedClip();
+    const bool showClip = clip && (m_playing || m_time > 0.0f) && (!clip->isDelta || m_baseIndex >= 0);
+    const int  posed    = showClip ? m_animIndex : -1;
+    if (posed == m_posedClip && (posed < 0 || m_time == m_posedTime)) return false;
+    m_posedClip = posed;
+    m_posedTime = m_time;
 
-    // Write sampled local transforms + recompose world transforms.
-    for (std::size_t i = 0; i < skel.bones.size(); ++i)
-        std::memcpy(skel.bones[i].localTransform, m_pose[i].local, sizeof(float) * 16);
-    RecomposeWorldTransforms(skel);
+    // Always from the bind pose: bones the clip does not animate stand there, not where
+    // another clip left them.
+    if (!showClip) {
+        for (std::size_t i = 0; i < skel.bones.size(); ++i)
+            std::memcpy(skel.bones[i].localTransform, m_skeleton->bones[i].transform, sizeof(float) * 16);
+    } else {
+        m_pose.resize(skel.bones.size());
+        for (std::size_t i = 0; i < skel.bones.size(); ++i)
+            std::memcpy(m_pose[i].local, m_skeleton->bones[i].transform, sizeof(float) * 16);
+        if (clip->isDelta)
+            m_interpolator.SampleDelta(m_clips[static_cast<std::size_t>(m_baseIndex)], *clip, m_time,
+                                       m_pose, m_baseCache, m_kfCache);
+        else
+            m_interpolator.Sample(*clip, m_time, m_pose, m_kfCache);
+        for (std::size_t i = 0; i < skel.bones.size(); ++i)
+            std::memcpy(skel.bones[i].localTransform, m_pose[i].local, sizeof(float) * 16);
+    }
+    Parsers::RecomposeWorldTransforms(skel);
+    return true;
 }
 
 void AnimationPlayer::InjectClipForTesting(AnimationClip clip) {
@@ -168,30 +181,13 @@ void AnimationPlayer::InjectClipForTesting(AnimationClip clip) {
     m_animIndex = 0;
     m_time      = 0.0f;
     m_playing   = false;   // tests call Play() explicitly
-    m_kfCache.clear();
+    ResetSampling();
 }
 
 uint32_t AnimationPlayer::CurrentFrame() const {
-    if (m_animIndex < 0) return 0;
-    if (static_cast<std::size_t>(m_animIndex) >= m_clips.size()) return 0;
-    const auto& c = m_clips[static_cast<std::size_t>(m_animIndex)];
-    return static_cast<uint32_t>(m_time * static_cast<float>(c.fps));
-}
-
-void AnimationPlayer::RecomposeWorldTransforms(Parsers::ResolvedSkeleton& skel) const {
-    // FCNS walk is parent-first since arrayParent indices are monotonically
-    // less than the child's index (BuildResolvedSkeleton property).
-    for (std::size_t i = 0; i < skel.bones.size(); ++i) {
-        auto& b = skel.bones[i];
-        if (b.arrayParent == static_cast<std::size_t>(-1) ||
-            b.arrayParent >= skel.bones.size()) {
-            // Root - world = local.
-            std::memcpy(b.worldTransform, b.localTransform, sizeof(float) * 16);
-        } else {
-            const auto& p = skel.bones[b.arrayParent];
-            MatrixMath::Multiply4x4RowMajor(b.localTransform, p.worldTransform, b.worldTransform);
-        }
-    }
+    const AnimationClip* clip = SelectedClip();
+    // Key times are frame / fps: a playhead on frame N can come back a rounding error below N.
+    return clip ? static_cast<uint32_t>(m_time * static_cast<float>(clip->fps) + 0.001f) : 0;
 }
 
 }} // namespace GGPKExp::Animation

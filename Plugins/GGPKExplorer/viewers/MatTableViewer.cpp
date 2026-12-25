@@ -7,10 +7,6 @@
 
 namespace GGPKExp {
 
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
 static std::string FormatWithCommas(uint64_t value) {
     std::string raw = std::to_string(value);
     std::string result;
@@ -24,10 +20,11 @@ static std::string FormatWithCommas(uint64_t value) {
     return result;
 }
 
-// Keep only hex digits [0-9A-F] from user input so we can match against
-// the uppercase hex representation of any u64 hash regardless of case /
-// '0x' prefix.
+// The typed text as HashHex64 writes a hash: no 0x prefix (the tables show one, so a pasted hash
+// has it), upper case, everything but hex digits dropped.
 static std::string HexNeedle(const char* input) {
+    while (std::isspace(static_cast<unsigned char>(*input))) ++input;
+    if (input[0] == '0' && (input[1] == 'x' || input[1] == 'X')) input += 2;
     std::string needle;
     for (const char* p = input; *p; ++p) {
         char c = static_cast<char>(std::toupper(static_cast<unsigned char>(*p)));
@@ -42,10 +39,6 @@ static std::string HashHex64(uint64_t hash) {
     std::snprintf(buf, sizeof(buf), "%016llX", static_cast<unsigned long long>(hash));
     return std::string(buf);
 }
-
-// ---------------------------------------------------------------------------
-// LoadData / Clear
-// ---------------------------------------------------------------------------
 
 void MatTableViewer::LoadData(std::vector<uint8_t> data, const std::string& path) {
     Clear();
@@ -77,23 +70,16 @@ void MatTableViewer::Clear() {
     m_matsSearch[0] = '\0';
     m_matsFiltered.clear();
     m_matsDirty = true;
-    m_matsSortCol = 0;
-    m_matsSortDir = ImGuiSortDirection_Ascending;
 
     m_combosSearch[0] = '\0';
     m_combosFiltered.clear();
     m_combosDirty = true;
-    m_combosSortCol = 0;
-    m_combosSortDir = ImGuiSortDirection_Ascending;
     m_hideNullCombos = true;
 }
 
-// ---------------------------------------------------------------------------
-// Filter rebuild
-// ---------------------------------------------------------------------------
-
 void MatTableViewer::RebuildMatsFilter() {
     m_matsDirty = false;
+    m_matsUnsorted = true;
     m_matsFiltered.clear();
 
     const auto& mats = m_tableData.mats;
@@ -118,6 +104,7 @@ void MatTableViewer::RebuildMatsFilter() {
 
 void MatTableViewer::RebuildCombosFilter() {
     m_combosDirty = false;
+    m_combosUnsorted = true;
     m_combosFiltered.clear();
 
     const auto& combos = m_tableData.combos;
@@ -137,9 +124,36 @@ void MatTableViewer::RebuildCombosFilter() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Render
-// ---------------------------------------------------------------------------
+// Orders row numbers by `value(row)`, equal values in file order.
+template <class Value>
+static void SortRows(std::vector<int>& rows, bool ascending, const Value& value) {
+    std::sort(rows.begin(), rows.end(), [&](int a, int b) {
+        const auto va = value(a), vb = value(b);
+        if (va != vb) return ascending ? va < vb : va > vb;
+        return a < b;
+    });
+}
+
+void MatTableViewer::SortMats(int column, bool ascending) {
+    const auto& mats = m_tableData.mats;
+    switch (column) {
+    case 0: SortRows(m_matsFiltered, ascending, [](int i) { return i; }); break;
+    case 1: SortRows(m_matsFiltered, ascending, [&](int i) { return mats[static_cast<size_t>(i)].keyHash; }); break;
+    case 2: SortRows(m_matsFiltered, ascending, [&](int i) { return mats[static_cast<size_t>(i)].valueHash; }); break;
+    default: break;
+    }
+}
+
+void MatTableViewer::SortCombos(int column, bool ascending) {
+    const auto& combos = m_tableData.combos;
+    switch (column) {
+    case 0: SortRows(m_combosFiltered, ascending, [](int i) { return i; }); break;
+    case 1: SortRows(m_combosFiltered, ascending, [&](int i) { return combos[static_cast<size_t>(i)].comboKey; }); break;
+    case 2: SortRows(m_combosFiltered, ascending, [&](int i) { return combos[static_cast<size_t>(i)].paramOffset; }); break;
+    case 3: SortRows(m_combosFiltered, ascending, [&](int i) { return combos[static_cast<size_t>(i)].paramCount; }); break;
+    default: break;
+    }
+}
 
 void MatTableViewer::Render() {
     if (!m_loaded) {
@@ -188,10 +202,6 @@ void MatTableViewer::RenderOverview() {
         "recompile shaders on the fly (stutters).");
 }
 
-// ---------------------------------------------------------------------------
-// Section 1 tab
-// ---------------------------------------------------------------------------
-
 void MatTableViewer::RenderMatsTab() {
     if (ImGui::InputText("Search (hex)##mats", m_matsSearch, sizeof(m_matsSearch)))
         m_matsDirty = true;
@@ -221,32 +231,9 @@ void MatTableViewer::RenderMatsTab() {
     const auto& mats = m_tableData.mats;
 
     if (ImGuiTableSortSpecs* spec = ImGui::TableGetSortSpecs()) {
-        if (spec->SpecsDirty && spec->SpecsCount > 0) {
-            m_matsSortCol = spec->Specs[0].ColumnIndex;
-            m_matsSortDir = spec->Specs[0].SortDirection;
-
-            const int col = m_matsSortCol;
-            const bool asc = (m_matsSortDir == ImGuiSortDirection_Ascending);
-            std::sort(m_matsFiltered.begin(), m_matsFiltered.end(),
-                [&mats, col, asc](int a, int b) {
-                    int cmp = 0;
-                    switch (col) {
-                    case 0:
-                        cmp = (a < b) ? -1 : (a > b) ? 1 : 0;
-                        break;
-                    case 1:
-                        if (mats[static_cast<size_t>(a)].keyHash < mats[static_cast<size_t>(b)].keyHash) cmp = -1;
-                        else if (mats[static_cast<size_t>(a)].keyHash > mats[static_cast<size_t>(b)].keyHash) cmp = 1;
-                        break;
-                    case 2:
-                        if (mats[static_cast<size_t>(a)].valueHash < mats[static_cast<size_t>(b)].valueHash) cmp = -1;
-                        else if (mats[static_cast<size_t>(a)].valueHash > mats[static_cast<size_t>(b)].valueHash) cmp = 1;
-                        break;
-                    default:
-                        break;
-                    }
-                    return asc ? (cmp < 0) : (cmp > 0);
-                });
+        if ((spec->SpecsDirty || m_matsUnsorted) && spec->SpecsCount > 0) {
+            SortMats(spec->Specs[0].ColumnIndex, spec->Specs[0].SortDirection == ImGuiSortDirection_Ascending);
+            m_matsUnsorted = false;
             spec->SpecsDirty = false;
         }
     }
@@ -270,10 +257,6 @@ void MatTableViewer::RenderMatsTab() {
 
     ImGui::EndTable();
 }
-
-// ---------------------------------------------------------------------------
-// Section 2 tab
-// ---------------------------------------------------------------------------
 
 void MatTableViewer::RenderCombosTab() {
     if (ImGui::Checkbox("Hide null markers (paramCount == 0)", &m_hideNullCombos))
@@ -303,43 +286,16 @@ void MatTableViewer::RenderCombosTab() {
     ImGui::TableSetupColumn("comboKey",      ImGuiTableColumnFlags_WidthFixed, 180.0f);
     ImGui::TableSetupColumn("paramOffset",   ImGuiTableColumnFlags_WidthFixed, 100.0f);
     ImGui::TableSetupColumn("paramCount",    ImGuiTableColumnFlags_WidthFixed, 100.0f);
-    ImGui::TableSetupColumn("inline params", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("inline params", ImGuiTableColumnFlags_WidthStretch | ImGuiTableColumnFlags_NoSort);
     ImGui::TableHeadersRow();
 
     const auto& combos = m_tableData.combos;
     const auto& params = m_tableData.paramIds;
 
     if (ImGuiTableSortSpecs* spec = ImGui::TableGetSortSpecs()) {
-        if (spec->SpecsDirty && spec->SpecsCount > 0) {
-            m_combosSortCol = spec->Specs[0].ColumnIndex;
-            m_combosSortDir = spec->Specs[0].SortDirection;
-
-            const int col = m_combosSortCol;
-            const bool asc = (m_combosSortDir == ImGuiSortDirection_Ascending);
-            std::sort(m_combosFiltered.begin(), m_combosFiltered.end(),
-                [&combos, col, asc](int a, int b) {
-                    int cmp = 0;
-                    switch (col) {
-                    case 0:
-                        cmp = (a < b) ? -1 : (a > b) ? 1 : 0;
-                        break;
-                    case 1:
-                        if (combos[static_cast<size_t>(a)].comboKey < combos[static_cast<size_t>(b)].comboKey) cmp = -1;
-                        else if (combos[static_cast<size_t>(a)].comboKey > combos[static_cast<size_t>(b)].comboKey) cmp = 1;
-                        break;
-                    case 2:
-                        if (combos[static_cast<size_t>(a)].paramOffset < combos[static_cast<size_t>(b)].paramOffset) cmp = -1;
-                        else if (combos[static_cast<size_t>(a)].paramOffset > combos[static_cast<size_t>(b)].paramOffset) cmp = 1;
-                        break;
-                    case 3:
-                        cmp = (combos[static_cast<size_t>(a)].paramCount < combos[static_cast<size_t>(b)].paramCount) ? -1 :
-                              (combos[static_cast<size_t>(a)].paramCount > combos[static_cast<size_t>(b)].paramCount) ?  1 : 0;
-                        break;
-                    default:
-                        break;
-                    }
-                    return asc ? (cmp < 0) : (cmp > 0);
-                });
+        if ((spec->SpecsDirty || m_combosUnsorted) && spec->SpecsCount > 0) {
+            SortCombos(spec->Specs[0].ColumnIndex, spec->Specs[0].SortDirection == ImGuiSortDirection_Ascending);
+            m_combosUnsorted = false;
             spec->SpecsDirty = false;
         }
     }
@@ -375,7 +331,7 @@ void MatTableViewer::RenderCombosTab() {
                 continue;
             }
 
-            // Inline preview — cap long lists, full dump available via tooltip.
+            // Long lists are cut here; the tooltip shows them whole.
             constexpr size_t kMaxShow = 32;
             const size_t show = std::min<size_t>(c.paramCount, kMaxShow);
             std::string preview;
@@ -409,10 +365,6 @@ void MatTableViewer::RenderCombosTab() {
 
     ImGui::EndTable();
 }
-
-// ---------------------------------------------------------------------------
-// Section 3 tab
-// ---------------------------------------------------------------------------
 
 void MatTableViewer::RenderParamsTab() {
     const std::string totalStr = FormatWithCommas(m_tableData.paramIds.size());

@@ -1,12 +1,12 @@
-// Plugins/GGPKExplorer/ui/TreePanel.cpp
 #include "TreePanel.h"
+#include "QuickMatch.h"  // AsciiLowered
 #include "UiText.h"      // SizeText, translated labels
 #include <imgui.h>
 #include <cstdio>
 #include <cctype>
-#include <algorithm>
 
-// Bookmark icon set — 10 FontAwesome icons
+// A saved bookmark holds the index (BookmarkEntry::iconIndex): never reorder. BookmarkManager.cpp has
+// the same ten.
 static constexpr int kBookmarkIconCount = 10;
 static const char* kBookmarkIcons[kBookmarkIconCount] = {
     "\xef\x80\x85",  // 0: star     U+F005
@@ -37,10 +37,6 @@ static void DisabledWrapped(const char* text) {
 
 namespace GGPKExp {
 
-// ---------------------------------------------------------------------------
-// Per-extension icon + color overrides
-// ---------------------------------------------------------------------------
-
 struct ExtensionAppearance {
     const char* icon;       // UTF-8 FontAwesome escape with trailing space, or nullptr
     ImVec4 color;           // alpha == 0 means use default
@@ -52,7 +48,7 @@ static ExtensionAppearance GetExtensionAppearance(const std::string& name) {
     std::string ext = name.substr(dot);
     for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 
-    if (ext == ".aoc")  return {"\xef\x84\xae ", ImVec4(0.95f, 0.55f, 0.75f, 1.0f)};  // U+F12E puzzle-piece
+    if (ext == ".ao" || ext == ".aoc") return {"\xef\x84\xae ", ImVec4(0.95f, 0.55f, 0.75f, 1.0f)};  // U+F12E puzzle-piece
     if (ext == ".psg")  return {"\xef\x83\xa8 ", ImVec4(0.70f, 0.85f, 0.55f, 1.0f)};  // U+F0E8 sitemap
     if (ext == ".sm")   return {"\xef\x86\xb2 ", ImVec4(0.75f, 0.65f, 0.95f, 1.0f)};  // U+F1B2 cube
     if (ext == ".smd")  return {"\xef\x86\xb2 ", ImVec4(0,0,0,0)};                    // U+F1B2 cube
@@ -61,10 +57,6 @@ static ExtensionAppearance GetExtensionAppearance(const std::string& name) {
     if (ext == ".tdt")  return {"\xef\x80\x8a ", ImVec4(0,0,0,0)};                    // U+F00A th (grid)
     return {nullptr, ImVec4(0,0,0,0)};
 }
-
-// ---------------------------------------------------------------------------
-// Icon prefix based on file type
-// ---------------------------------------------------------------------------
 
 static const char* GetFileTypeIcon(FileType type) {
     switch (type) {
@@ -80,72 +72,45 @@ static const char* GetFileTypeIcon(FileType type) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Selection helpers
-// ---------------------------------------------------------------------------
+static SelectedEntry EntryOf(const TreeEntry& entry) {
+    return { entry.fullPath, entry.isDirectory, entry.nodePtr };
+}
+
+// The tree's rows as TreeSelection reads them.
+namespace {
+struct TreeRows {
+    const VirtualTree& tree;
+    int Count() const { return static_cast<int>(tree.GetFlatList().size()); }
+    SelectedEntry Entry(int row) const { return EntryOf(tree.GetFlatList()[static_cast<size_t>(row)]); }
+    int RowOf(const std::string& path) const {
+        const uint32_t row = tree.FindByPath(path);
+        return row == UINT32_MAX ? -1 : static_cast<int>(row);
+    }
+};
+} // namespace
 
 void TreePanel::ClearSelection() {
-    m_selectedIndices.clear();
-    m_selectedPath.clear();
-}
-
-std::vector<std::string> TreePanel::GetSelectedPaths() const {
-    std::vector<std::string> paths;
-    if (!m_tree) return paths;
-    const auto& flatList = m_tree->GetFlatList();
-    for (int idx : m_selectedIndices) {
-        if (idx >= 0 && idx < static_cast<int>(flatList.size()))
-            paths.push_back(flatList[static_cast<uint32_t>(idx)].fullPath);
-    }
-    return paths;
-}
-
-bool TreePanel::HasAnyDirSelected() const {
-    if (!m_tree) return false;
-    const auto& flatList = m_tree->GetFlatList();
-    for (int idx : m_selectedIndices) {
-        if (idx >= 0 && idx < static_cast<int>(flatList.size()) &&
-            flatList[static_cast<uint32_t>(idx)].isDirectory)
-            return true;
-    }
-    return false;
-}
-
-bool TreePanel::HasAnyFileSelected() const {
-    if (!m_tree) return false;
-    const auto& flatList = m_tree->GetFlatList();
-    for (int idx : m_selectedIndices) {
-        if (idx >= 0 && idx < static_cast<int>(flatList.size()) &&
-            !flatList[static_cast<uint32_t>(idx)].isDirectory)
-            return true;
-    }
-    return false;
+    m_selection.Clear();
+    m_context = {};
+    m_contextFacts = {};
+    m_revealPath.clear();
+    m_highlightPath.clear();
 }
 
 void TreePanel::SetSelectedPath(const std::string& path) {
-    m_selectedPath = path;
-    m_selectedIndices.clear();
-    if (m_tree) {
-        uint32_t idx = m_tree->FindByPath(path);
-        if (idx != UINT32_MAX) {
-            m_selectedIndices.insert(static_cast<int>(idx));
-            m_lastClickedIndex = static_cast<int>(idx);
-        }
-    }
+    const uint32_t row = m_tree ? m_tree->FindByPath(path) : UINT32_MAX;
+    if (row == UINT32_MAX)
+        m_selection.Clear();
+    else
+        m_selection.SelectOnly(EntryOf(m_tree->GetFlatList()[row]));
 }
 
 void TreePanel::RevealSelected() {
-    if (!m_tree || m_selectedPath.empty()) return;
-    uint32_t idx = m_tree->FindByPath(m_selectedPath);
-    if (idx == UINT32_MAX) return;
-    m_pendingRevealRow = static_cast<int>(idx);
-    m_highlightRow     = static_cast<int>(idx);
-    m_highlightEndTime = ImGui::GetTime() + 1.5;  // 1.5s visible fade
+    if (m_selection.Primary().empty()) return;
+    m_revealPath       = m_selection.Primary();
+    m_highlightPath    = m_selection.Primary();
+    m_highlightEndTime = ImGui::GetTime() + 1.5;
 }
-
-// ---------------------------------------------------------------------------
-// Render
-// ---------------------------------------------------------------------------
 
 void TreePanel::Render(float width) {
     if (!m_tree) {
@@ -169,13 +134,15 @@ void TreePanel::Render(float width) {
     ImGuiListClipper clipper;
     clipper.Begin(itemCount);
 
-    // Force the clipper to render our reveal target even when it's offscreen,
-    // otherwise SetScrollHereY has nothing to anchor to.
-    if (m_pendingRevealRow >= 0 && m_pendingRevealRow < itemCount) {
-        clipper.IncludeItemByIndex(m_pendingRevealRow);
-    }
+    // The row to reveal is drawn even when it is off screen: SetScrollHereY needs it as its anchor.
+    const TreeRows rows{ *m_tree };
+    const int revealRow = m_revealPath.empty() ? -1 : rows.RowOf(m_revealPath);
+    m_revealPath.clear();
+    if (revealRow >= 0) clipper.IncludeItemByIndex(revealRow);
+    if (!m_highlightPath.empty() && ImGui::GetTime() >= m_highlightEndTime) m_highlightPath.clear();
 
     bool openContextMenu = false;
+    uint32_t toggleRow = UINT32_MAX;   // the folder clicked: opened or closed after the loop
     auto& io = ImGui::GetIO();
 
     while (clipper.Step()) {
@@ -185,18 +152,13 @@ void TreePanel::Render(float width) {
 
             ImGui::PushID(row);
 
-            if (row == m_pendingRevealRow) {
-                ImGui::SetScrollHereY(0.5f);
-                m_pendingRevealRow = -1;  // one-shot
-            }
+            if (row == revealRow) ImGui::SetScrollHereY(0.5f);
 
-            bool isSelected = m_selectedIndices.count(row) > 0;
+            bool isSelected = m_selection.Contains(entry.fullPath);
 
-            // Full-width Selectable for hit testing (covers the entire row).
             float indent = entry.depth * 16.0f;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + indent);
 
-            // Build display text for the Selectable label
             char label[512];
             const char* bmPrefix = "";
             char bmBuf[16] = {};
@@ -225,8 +187,6 @@ void TreePanel::Render(float width) {
                 }
             }
 
-            // Color the text: directories blue-ish, selected items yellow,
-            // per-extension overrides for certain file types.
             ImVec4 textColor;
             if (isSelected) {
                 textColor = ImVec4(1.0f, 1.0f, 0.4f, 1.0f);
@@ -242,10 +202,9 @@ void TreePanel::Render(float width) {
             bool clicked = ImGui::Selectable(label, isSelected, ImGuiSelectableFlags_None);
             ImGui::PopStyleColor();
 
-            // ----- Flash highlight after RevealSelected() -----
-            if (row == m_highlightRow && ImGui::GetTime() < m_highlightEndTime) {
+            if (!m_highlightPath.empty() && entry.fullPath == m_highlightPath) {
                 double remaining = m_highlightEndTime - ImGui::GetTime();
-                float  alpha = static_cast<float>(remaining / 1.5) * 0.55f;  // fade 0.55 -> 0
+                float  alpha = static_cast<float>(remaining / 1.5) * 0.55f;
                 if (alpha < 0.0f) alpha = 0.0f;
                 ImVec2 rmin = ImGui::GetItemRectMin();
                 ImVec2 rmax = ImGui::GetItemRectMax();
@@ -253,69 +212,18 @@ void TreePanel::Render(float width) {
                 ImGui::GetWindowDrawList()->AddRectFilled(rmin, rmax, col, 2.0f);
             }
 
-            // ----- Click handling: multi-select logic -----
+            // A plain left click also opens or closes a folder.
             if (clicked) {
-                bool ctrl = io.KeyCtrl;
-                bool shift = io.KeyShift;
-
-                if (ctrl && shift) {
-                    // Ctrl+Shift: ADD range to selection (don't clear)
-                    if (m_lastClickedIndex >= 0) {
-                        int lo = std::min(m_lastClickedIndex, row);
-                        int hi = std::max(m_lastClickedIndex, row);
-                        for (int i = lo; i <= hi; ++i)
-                            m_selectedIndices.insert(i);
-                    } else {
-                        m_selectedIndices.insert(row);
-                    }
-                    // Don't update m_lastClickedIndex for Ctrl+Shift
-                } else if (shift) {
-                    // Shift: SELECT range from anchor to clicked (clear first)
-                    m_selectedIndices.clear();
-                    int anchor = (m_lastClickedIndex >= 0) ? m_lastClickedIndex : row;
-                    int lo = std::min(anchor, row);
-                    int hi = std::max(anchor, row);
-                    for (int i = lo; i <= hi; ++i)
-                        m_selectedIndices.insert(i);
-                    // Don't update m_lastClickedIndex for Shift
-                } else if (ctrl) {
-                    // Ctrl: TOGGLE single item (don't expand folders)
-                    if (m_selectedIndices.count(row))
-                        m_selectedIndices.erase(row);
-                    else
-                        m_selectedIndices.insert(row);
-                    m_lastClickedIndex = row;
-                } else {
-                    // Plain click: clear all, select one, expand/collapse dirs
-                    m_selectedIndices.clear();
-                    m_selectedIndices.insert(row);
-                    m_lastClickedIndex = row;
-
-                    if (entry.isDirectory) {
-                        m_tree->ToggleExpand(idx);
-                    }
-                }
-
-                // Update primary selected path (last clicked for callbacks)
-                m_selectedPath = entry.fullPath;
-                if (m_onSelect) {
-                    m_onSelect(entry);
-                }
+                if (entry.isDirectory && !io.KeyCtrl && !io.KeyShift) toggleRow = idx;
+                if (m_selection.Click(rows, row, io.KeyCtrl, io.KeyShift) && m_onSelect)
+                    m_onSelect(EntryOf(entry));
             }
 
-            // ----- Right click -----
+            // The menu's single-entry actions act on the row under the cursor.
             if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Right)) {
-                // If right-clicked item is NOT in selection, reset to just this item
-                if (m_selectedIndices.count(row) == 0) {
-                    m_selectedIndices.clear();
-                    m_selectedIndices.insert(row);
-                    m_lastClickedIndex = row;
-                    m_selectedPath = entry.fullPath;
-                    if (m_onSelect) {
-                        m_onSelect(entry);
-                    }
-                }
-                m_contextMenuIndex = idx;
+                if (m_selection.ContextClick(EntryOf(entry)) && m_onSelect)
+                    m_onSelect(EntryOf(entry));
+                OpenContextMenu(entry);
                 openContextMenu = true;
             }
 
@@ -325,46 +233,55 @@ void TreePanel::Render(float width) {
 
     clipper.End();
 
-    // Open popup OUTSIDE PushID so ID stack matches BeginPopup in RenderContextMenu
+    // Not inside the loop: it changes the list the loop walks.
+    if (toggleRow != UINT32_MAX) m_tree->ToggleExpand(toggleRow);
+
+    // Outside the PushID of the row, so that the id is the one RenderContextMenu asks for.
     if (openContextMenu) {
         ImGui::OpenPopup("##GGPKTreeCtx");
     }
 
-    // Context menu popup
     RenderContextMenu();
 
     ImGui::EndChild();
 }
 
-// ---------------------------------------------------------------------------
-// RenderContextMenu
-// ---------------------------------------------------------------------------
+// What the menu offers depends on the whole selection: gathered once, when it opens.
+void TreePanel::OpenContextMenu(const TreeEntry& entry) {
+    m_context = EntryOf(entry);
+    m_contextFacts = {};
+    for (const SelectedEntry& selected : m_selection.Sorted()) {
+        const std::string lower = AsciiLowered(selected.path);
+        if (selected.isDirectory || lower.ends_with(".datc64")) m_contextFacts.tables = true;
+        if (selected.isDirectory || lower.ends_with(".dds")) m_contextFacts.textures = true;
+        if (m_tree->IsBookmarked(selected.path))
+            m_contextFacts.bookmarked = true;
+        else
+            m_contextFacts.notBookmarked = true;
+    }
+}
 
 void TreePanel::RenderContextMenu() {
     if (!ImGui::BeginPopup("##GGPKTreeCtx"))
         return;
-
-    if (!m_tree || m_contextMenuIndex >= static_cast<uint32_t>(m_tree->GetFlatList().size())) {
+    if (m_context.path.empty()) {   // the archive closed under the open menu
+        ImGui::CloseCurrentPopup();
         ImGui::EndPopup();
         return;
     }
 
-    bool hasDirs = HasAnyDirSelected();
-    bool hasFiles = HasAnyFileSelected();
-    bool multiSel = HasMultipleSelected();
+    const bool hasDirs = m_selection.AnyDirectory();
+    const bool hasFiles = m_selection.AnyFile();
+    const bool multiSel = m_selection.Size() > 1;
+    const SelectedEntry& entry = m_context;
 
-    const auto& entry = m_tree->GetFlatList()[m_contextMenuIndex];
-
-    // --- Search item (always first) ---
     if (hasDirs || (hasDirs && hasFiles)) {
-        // Folders selected (or mixed)
         if (ImGui::MenuItem(WithIcon("\xef\x80\x82", I18n::TrId("tree_search_in_selected")).c_str())) {
             wantsSearch = true;
             wantsSearchFilesTab = false;
             ImGui::CloseCurrentPopup();
         }
     } else if (hasFiles && !hasDirs) {
-        // Files only
         if (ImGui::MenuItem(WithIcon("\xef\x80\x82", I18n::TrId("tree_find_replace_in_selected")).c_str())) {
             wantsSearch = true;
             wantsSearchFilesTab = true;
@@ -374,7 +291,6 @@ void TreePanel::RenderContextMenu() {
 
     ImGui::Separator();
 
-    // --- Directory-specific items (only when single dir selected) ---
     if (entry.isDirectory && !multiSel) {
         if (ImGui::MenuItem(WithIcon("\xef\x95\xae", I18n::TrId("tree_extract_directory")).c_str())) {
             wantsExtractDir = true;
@@ -392,7 +308,6 @@ void TreePanel::RenderContextMenu() {
         ImGui::Separator();
     }
 
-    // --- File-specific items (only when single file selected) ---
     if (!entry.isDirectory && !multiSel) {
         if (ImGui::MenuItem(WithIcon("\xef\x95\xae", I18n::TrId("tree_extract_file")).c_str())) {
             wantsExtractFile = true;
@@ -405,7 +320,6 @@ void TreePanel::RenderContextMenu() {
         ImGui::Separator();
     }
 
-    // --- Multi-select extract (2+ selected, files and/or directories) ---
     if (multiSel && (hasFiles || hasDirs)) {
         if (ImGui::MenuItem(WithIcon("\xef\x95\xae", I18n::TrId("tree_extract_selected")).c_str())) {
             wantsExtractSelectedFiles = true;
@@ -414,30 +328,11 @@ void TreePanel::RenderContextMenu() {
         ImGui::Separator();
     }
 
-    // --- Save As (convert): .datc64 -> JSON/CSV, .dds -> DDS/PNG ---
     {
-        bool sawDir = false, sawDatc64 = false, sawDds = false;
-        const auto& flatList = m_tree->GetFlatList();
-        auto endsWithCI = [](const std::string& s, const char* suf) {
-            size_t n = 0; while (suf[n]) ++n;
-            if (s.size() < n) return false;
-            for (size_t i = 0; i < n; ++i) {
-                char a = static_cast<char>(std::tolower(static_cast<unsigned char>(s[s.size() - n + i])));
-                if (a != suf[i]) return false;
-            }
-            return true;
-        };
-        for (int idx : m_selectedIndices) {
-            if (idx < 0 || idx >= static_cast<int>(flatList.size())) continue;
-            const auto& e = flatList[static_cast<uint32_t>(idx)];
-            if (e.isDirectory) sawDir = true;
-            else if (endsWithCI(e.name, ".datc64")) sawDatc64 = true;
-            else if (endsWithCI(e.name, ".dds")) sawDds = true;
-        }
-        const bool showJsonCsv = sawDir || sawDatc64;
-        const bool showDdsPng  = sawDir || sawDds;
+        const bool showJsonCsv = m_contextFacts.tables;
+        const bool showDdsPng  = m_contextFacts.textures;
         if (showJsonCsv || showDdsPng) {
-            if (ImGui::BeginMenu(WithIcon("\xef\x83\x87", I18n::TrId("tree_save_as")).c_str())) {  // FA floppy-disk (U+F0C7)
+            if (ImGui::BeginMenu(WithIcon("\xef\x83\x87", I18n::TrId("tree_save_as")).c_str())) {  // floppy-disk U+F0C7
                 if (showJsonCsv) {
                     if (ImGui::MenuItem("JSON")) { wantsSaveAs = true; saveAsFormat = SaveFormat::Json; ImGui::CloseCurrentPopup(); }
                     if (ImGui::MenuItem("CSV"))  { wantsSaveAs = true; saveAsFormat = SaveFormat::Csv;  ImGui::CloseCurrentPopup(); }
@@ -452,7 +347,6 @@ void TreePanel::RenderContextMenu() {
         }
     }
 
-    // --- Copy items (single selection only) ---
     if (!multiSel) {
         if (ImGui::MenuItem(WithIcon("\xef\x83\x85", I18n::TrId("tree_copy_path")).c_str())) {
             wantsCopyPath = true;
@@ -465,24 +359,8 @@ void TreePanel::RenderContextMenu() {
         ImGui::Separator();
     }
 
-    // Check if ANY selected item is bookmarked (for showing Remove option)
-    bool anyBookmarked = false;
-    bool anyNotBookmarked = false;
-    {
-        const auto& flatList = m_tree->GetFlatList();
-        for (int idx : m_selectedIndices) {
-            if (idx >= 0 && idx < static_cast<int>(flatList.size())) {
-                if (flatList[static_cast<uint32_t>(idx)].isBookmarked)
-                    anyBookmarked = true;
-                else
-                    anyNotBookmarked = true;
-            }
-        }
-    }
-
-    if (anyNotBookmarked || !anyBookmarked) {
+    if (m_contextFacts.notBookmarked) {
         if (ImGui::BeginMenu(WithIcon("\xef\x80\x85", I18n::TrId("tree_add_bookmark")).c_str())) {
-            // 5x2 icon grid with vertically centered icons
             const ImVec2 btnSize(24, 24);
             for (int i = 0; i < kBookmarkIconCount; ++i) {
                 ImGui::PushID(i);
@@ -492,7 +370,6 @@ void TreePanel::RenderContextMenu() {
                     wantsAddBookmark = true;
                     ImGui::CloseCurrentPopup();
                 }
-                // Draw icon centered over the selectable
                 ImVec2 textSize = ImGui::CalcTextSize(kBookmarkIcons[i]);
                 float offsetX = (btnSize.x - textSize.x) * 0.5f;
                 float offsetY = (btnSize.y - textSize.y) * 0.5f;
@@ -505,7 +382,7 @@ void TreePanel::RenderContextMenu() {
         }
     }
 
-    if (anyBookmarked) {
+    if (m_contextFacts.bookmarked) {
         if (ImGui::MenuItem(WithIcon("\xef\x80\x85", I18n::TrId("tree_remove_bookmark")).c_str())) {
             wantsRemoveBookmark = true;
             ImGui::CloseCurrentPopup();

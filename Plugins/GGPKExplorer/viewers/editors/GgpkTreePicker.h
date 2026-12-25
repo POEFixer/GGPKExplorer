@@ -1,65 +1,87 @@
 #pragma once
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <future>
 #include <string>
 #include <vector>
-#include <functional>
 
 namespace GGPKExp {
 
-class VirtualTree;
 class GGPKManager;
 
-// -----------------------------------------------------------------------------
-// Phase 5 / T17 — reusable GGPK file-picker modal.
+// The archive's files with one of a column's extensions, for the path completion and the file
+// picker. The archive holds about five million files, so they are collected once, on a worker.
 //
-// Shows every file in the GGPK (filtered by extension list) with a search
-// box. Click a file → onSelect callback fires with the full path.
-//
-// Source preference:
-//   * GGPKManager (when provided) — covers BOTH loose GGPK files and bundle2
-//     contents (~hundreds of thousands of files in POE2).
-//   * VirtualTree (fallback) — covers only loose GGPK files (~1k in POE2).
-//     Used if the caller has no manager handy.
-//
-// Usage:
-//   picker.Open(mgr, tree, ".csd", {}, [](const std::string& p){ ... });
-//   // In your Render loop, call picker.Render() at WINDOW scope (outside
-//   // any BeginChild) — ImGui modals live at window scope.
-//
-// filterExt: single extension including dot (e.g. ".csd"), empty = any.
-// filterExts: alternative list (e.g. {".csd", ".otc"}), empty = ignored.
-// -----------------------------------------------------------------------------
-class GgpkTreePicker {
+// The entries point into the archive's own path strings: Clear() (which stops the worker and waits
+// for it) must run before the archive closes. CellEditorPanel::Close does it, and every viewer is
+// cleared before GGPKManager::Close.
+class ArchiveFileList {
 public:
-    // Preferred: pass both sources; manager wins when non-null.
-    void Open(GGPKManager* manager,
-              VirtualTree* tree,
-              const std::string& filterExt,
-              const std::vector<std::string>& filterExts,
-              std::function<void(const std::string&)> onSelect);
-
-    // Legacy overload — tree-only. Kept for any callers that don't have a
-    // manager handle; covers loose files only.
-    void Open(VirtualTree* tree,
-              const std::string& filterExt,
-              const std::vector<std::string>& filterExts,
-              std::function<void(const std::string&)> onSelect);
-
-    // Call every frame from window scope (outside BeginChild).
-    void Render();
-
-    bool IsOpen() const { return m_open; }
+    // `extensions` in lower case. Nothing happens when they are collected already or being collected.
+    void Collect(const GGPKManager* manager, const std::vector<std::string>& extensions);
+    void Clear();
+    // True once the files are there.
+    bool Ready();
+    const std::vector<const std::string*>& Files() const { return m_files; }
 
 private:
-    GGPKManager* m_manager = nullptr;
-    VirtualTree* m_tree = nullptr;
-    std::string m_filter;
-    std::vector<std::string> m_filters;
+    std::vector<std::string> m_extensions;
+    std::vector<const std::string*> m_files;
+    std::future<std::vector<const std::string*>> m_future;
+    std::atomic<bool> m_cancel{false};
+};
+
+// The files of such a list whose path holds a text. A list can hold more than a million files and
+// the search runs on the thread that draws the overlay, so each frame spends only a few
+// milliseconds on it and shows what was found so far.
+//
+// It keeps entries of the list and its place in it: Clear() it whenever the list changes.
+class ArchivePathSearch {
+public:
+    // Looks for `needle` (in lower case; empty: for nothing) from now on. A text that holds the
+    // last one goes on with the files the last one left.
+    void Search(const std::string& needle);
+    void Clear() { Search({}); }
+    // Goes on until every file was looked at, `limit` files were found (true) or the time is up
+    // (false: call again in the next frame). `files` is the same list until the next Clear().
+    bool Run(const std::vector<const std::string*>& files, size_t limit = SIZE_MAX, double milliseconds = kFrameMs);
+
+    const std::string& Needle() const { return m_needle; }
+    // In the order of the list.
+    const std::vector<const std::string*>& Found() const { return m_found; }
+
+    static constexpr double kFrameMs = 3.0;
+
+private:
+    std::string m_needle;
+    std::vector<const std::string*> m_found;
+    // Still to look at: m_left (what the last text had found) from m_nextLeft on, then the list from
+    // m_nextFile on.
+    std::vector<const std::string*> m_left;
+    size_t m_nextLeft = 0;
+    size_t m_nextFile = 0;
+};
+
+// The "Browse GGPK" window: the files of an ArchiveFileList with a search box. A click on a file
+// calls onSelect with its full path. Render() runs every frame, outside any BeginChild.
+class GgpkTreePicker {
+public:
+    // `files` must outlive the picker's open window (Close it before the list is cleared).
+    void Open(ArchiveFileList* files, std::function<void(const std::string&)> onSelect);
+    void Close();
+    void Render();
+
+private:
+    ArchiveFileList* m_files = nullptr;
     std::function<void(const std::string&)> m_onSelect;
     bool m_open = false;
-    bool m_openRequested = false;
-    char m_searchBuf[256] = {};
 
-    bool ExtensionMatches(const std::string& pathLower) const;
+    std::string m_search;
+    double m_lastTypeTime = 0.0;
+    ArchivePathSearch m_filter;   // takes m_search shortly after the last key
+
+    bool UpdateFilter();
 };
 
 } // namespace GGPKExp

@@ -1,4 +1,3 @@
-// Plugins/GGPKExplorer/core/ExtractJob.cpp
 #include "ExtractJob.h"
 #include "Index.h"
 #include "FileRecord.h"
@@ -442,10 +441,6 @@ void ConvertLoop(RunState& state, ByteQueue& in, ByteQueue& out) {
 
 } // namespace
 
-// ---------------------------------------------------------------------------
-// Output paths and files
-// ---------------------------------------------------------------------------
-
 bool BuildOutputPath(const std::wstring& base, const std::string& utf8RelativePath,
                      const std::wstring& replaceExtension, std::wstring& out, std::string& why) {
     std::wstring rel;
@@ -537,10 +532,7 @@ bool WriteWholeFile(const std::wstring& path, const uint8_t* data, size_t size, 
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Run: read (batch) -> [convert pool] -> writer threads
-// ---------------------------------------------------------------------------
-
+// Read (batch) -> [convert pool] -> writer threads.
 ExtractJob::Summary ExtractJob::Run(GGPK::Index& index, const std::vector<Item>& items, const Options& options,
                                     std::atomic<bool>& stop, std::atomic<size_t>& done) {
     const auto started = std::chrono::steady_clock::now();
@@ -643,10 +635,6 @@ ExtractJob::Summary ExtractJob::Run(GGPK::Index& index, const std::vector<Item>&
     summary.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return summary;
 }
-
-// ---------------------------------------------------------------------------
-// Start / CancelAndJoin
-// ---------------------------------------------------------------------------
 
 unsigned ExtractJob::DefaultReadWorkers() {
     const unsigned hw = std::thread::hardware_concurrency();

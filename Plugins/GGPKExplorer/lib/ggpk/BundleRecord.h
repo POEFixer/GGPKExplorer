@@ -2,16 +2,15 @@
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
-#include <memory>
 
 namespace GGPK {
 
 class Index;
-class Bundle;
 class FileRecord;
 
-/// Metadata for one bundle in the Index.
+/// One bundle of the Index.
 class BundleRecord {
 public:
     BundleRecord(std::string path, int32_t uncompressedSize, Index* index, int32_t bundleIndex)
@@ -20,10 +19,13 @@ public:
         , m_index(index)
         , m_bundleIndex(bundleIndex) {}
 
-    /// Path without ".bundle.bin" extension (as stored in Index)
+    /// Path without ".bundle.bin", as the index stores it.
     const std::string& GetPathBase() const { return m_path; }
 
-    /// Full path with ".bundle.bin" extension
+    /// One of the bundles made for changed files (LibGGPK3/<number>), not one of the game's.
+    bool IsCustom() const { return m_path.starts_with(kCustomPath); }
+    static constexpr const char* kCustomPath = "LibGGPK3/";
+
     std::string GetPath() const { return m_path + ".bundle.bin"; }
 
     int32_t GetUncompressedSize() const { return m_uncompressedSize; }
@@ -41,13 +43,11 @@ public:
     }
     void AddFile(FileRecord* f) { m_files.push_back(f); }
 
-    /// Every FileRecord::Write that redirects a game file calls it (~455k times in a
-    /// PotatoMode Apply). O(log n) amortized instead of a linear find + erase: the slot is
-    /// cleared (a hole) and found through a sorted (pointer, slot) lookup built the first
-    /// time a bundle loses a file; the list is compacted, order kept, once half of it is
-    /// holes. The lookup costs memory only for bundles that lose files, until they compact;
-    /// a slot per FileRecord would grow every record's heap block (+16 bytes, about 66 MB on
-    /// a 4.27M-file index).
+    /// Every FileRecord::Write that redirects a game file calls it (about 455,000 times in a
+    /// Black Screen Apply), so it is O(log n) amortized: the slot is found through a sorted
+    /// (pointer, slot) lookup, built when a bundle first loses a file, and cleared; the list is
+    /// compacted, order kept, once half of it is holes. A slot number in every FileRecord would
+    /// cost 16 bytes each, about 66 MB on an index of 4.27M files.
     void RemoveFile(FileRecord* f) {
         if (!RemoveFromLookup(f)) {
             // Small bundle, or a file added after the lookup was built.
@@ -62,17 +62,6 @@ public:
             Compact();
     }
 
-    /// Try to get a Bundle instance via the factory
-    std::unique_ptr<Bundle> TryGetBundle() const;
-
-    /// Size when serialized to Index binary
-    int32_t GetRecordLength() const {
-        return static_cast<int32_t>(m_path.size()) + sizeof(int32_t) + sizeof(int32_t);
-    }
-
-    /// Serialize to binary (for Index::Save)
-    void Serialize(std::vector<uint8_t>& out) const;
-
 private:
     friend class Index;
 
@@ -80,6 +69,9 @@ private:
     int32_t m_uncompressedSize;
     Index* m_index;
     int32_t m_bundleIndex;
+    /// Where the bytes end that the index on disk names in this bundle (Index: they are kept
+    /// until a new index is in place).
+    int64_t m_committedEnd = 0;
     static constexpr size_t kLookupMinFiles = 64;
 
     /// Clears f's slot through the lookup; false when the lookup does not hold f.

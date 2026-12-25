@@ -11,14 +11,12 @@ namespace GGPKExp { namespace Animation {
 
 namespace {
 
-// Font Awesome 6 glyphs (host's atlas already loads FA6 ranges).
-constexpr const char* ICON_PLAY  = "\xef\x81\x8b";   // U+F04B
-constexpr const char* ICON_PAUSE = "\xef\x81\x8c";   // U+F04C
+// Font Awesome 6 glyphs; the host's font atlas has them.
+constexpr const char* ICON_PLAY  = "\xef\x81\x8b";
+constexpr const char* ICON_PAUSE = "\xef\x81\x8c";
 
-// Labels are user-facing; actual backend speed multiplier = label × 10.
-// Matches empirical "normal speed feel": label "1.0x" → internal 10.0 plays
-// at the rate a user perceives as 1x.
-constexpr float kSpeedVals[]   = {0.5f, 1.0f, 5.0f, 10.0f, 15.0f, 20.0f, 25.0f};
+// 1.0x is the clip's own speed (its fps).
+constexpr float kSpeedVals[]   = {0.05f, 0.1f, 0.5f, 1.0f, 1.5f, 2.0f, 2.5f};
 constexpr const char* kSpeedLabels[] = {"0.05x", "0.1x", "0.5x", "1.0x", "1.5x", "2.0x", "2.5x"};
 constexpr int kSpeedCount = 7;
 
@@ -32,10 +30,8 @@ int ClosestSpeedIndex(float speed) {
     return best;
 }
 
-// Renders the chevron toggle button. Width = kCollapsedWidth.
-// Writes to state.collapsed. Returns true if toggled this frame.
 bool RenderChevron(AnimationPanelState& state, float panelHeight) {
-    const char* glyph = state.collapsed ? "\xe2\x80\xba" : "\xe2\x80\xb9"; // rsaquo / lsaquo
+    const char* glyph = state.collapsed ? "\xe2\x80\xba" : "\xe2\x80\xb9"; // U+203A right, U+2039 left
     const ImVec2 size(kCollapsedWidth, panelHeight);
     ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 4));
     const bool clicked = ImGui::Button(glyph, size);
@@ -44,8 +40,6 @@ bool RenderChevron(AnimationPanelState& state, float panelHeight) {
     return clicked;
 }
 
-// Play/Pause icon button. Cyan background when playing.
-// Returns true if clicked.
 bool RenderPlayPause(AnimationPlayer& player) {
     const bool playing = player.IsPlaying();
     const ImVec4 bgIdle   (0.20f, 0.20f, 0.22f, 1.0f);
@@ -65,11 +59,10 @@ bool RenderPlayPause(AnimationPlayer& player) {
     const ImVec2 btnSize(28.0f, 28.0f);
     const char* icon = playing ? ICON_PAUSE : ICON_PLAY;
 
-    // Centered icon: wrap button + overlay text.
     const ImVec2 cur = ImGui::GetCursorScreenPos();
     const bool pressed = ImGui::Button("##playpause", btnSize);
 
-    // Overlay the icon centered inside the button.
+    // Drawn over the button to stand in its middle.
     const ImVec2 iconSize = ImGui::CalcTextSize(icon);
     const ImVec2 iconPos(cur.x + (btnSize.x - iconSize.x) * 0.5f,
                          cur.y + (btnSize.y - iconSize.y) * 0.5f);
@@ -85,8 +78,7 @@ bool RenderPlayPause(AnimationPlayer& player) {
     return pressed;
 }
 
-// Speed combo whose width shrinks/grows to fit the selected label.
-// Returns true if user picked a different speed.
+// As wide as the selected label needs.
 bool RenderSpeedCombo(AnimationPlayer& player, float* settingsSpeed) {
     const int curIdx = ClosestSpeedIndex(player.Speed());
     const char* label = kSpeedLabels[curIdx];
@@ -121,37 +113,62 @@ void RenderAnimList(AnimationPlayer& player, float listHeight) {
 
     if (ImGui::BeginListBox("##animlist", ImVec2(-FLT_MIN, listHeight))) {
         const std::size_t sel = player.SelectedAnimIndex();
-        for (std::size_t i = 0; i < names.size(); ++i) {
-            const bool isSel = (i == sel);
-            const float dur = (i < clips.size()) ? clips[i].duration : 0.0f;
+        ImGuiListClipper clipper;   // a rig can have over 500 clips
+        clipper.Begin(static_cast<int>(names.size()));
+        while (clipper.Step()) {
+            for (int row = clipper.DisplayStart; row < clipper.DisplayEnd; ++row) {
+                const auto i = static_cast<std::size_t>(row);
+                const bool isSel = (i == sel);
 
-            char row[192];
-            std::snprintf(row, sizeof(row), "%s%s  %.2fs",
-                          isSel ? "* " : "  ",
-                          names[i].c_str(),
-                          dur);
+                // The length is known once the clip was parsed (its first selection). The
+                // text changes with it, the row's id does not.
+                char length[32] = "";
+                if (player.IsParsed(i))
+                    std::snprintf(length, sizeof(length), "  %.2fs", clips[i].duration);
+                char label[320];
+                std::snprintf(label, sizeof(label), "%s%s%s###clip",
+                              isSel ? "* " : "  ", names[i].c_str(), length);
 
-            if (ImGui::Selectable(row, isSel,
-                                  ImGuiSelectableFlags_AllowDoubleClick)) {
-                player.SelectAnimation(i);
-                if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left)) {
-                    player.Play();
+                ImGui::PushID(row);
+                if (ImGui::Selectable(label, isSel, ImGuiSelectableFlags_AllowDoubleClick)) {
+                    player.SelectAnimation(i);
+                    if (ImGui::IsMouseDoubleClicked(ImGuiMouseButton_Left))
+                        player.Play();
                 }
+                ImGui::PopID();
             }
         }
         ImGui::EndListBox();
     }
 }
 
+void RenderWarnings(const std::vector<std::string>& warnings) {
+    if (warnings.empty()) return;
+    ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.30f, 1.0f),
+                      "!  %zu warnings", warnings.size());
+    if (ImGui::IsItemHovered()) {
+        ImGui::BeginTooltip();
+        int maxShow = 10;
+        for (const auto& w : warnings) {
+            if (--maxShow < 0) { ImGui::Text("... (more)"); break; }
+            ImGui::TextUnformatted(w.c_str());
+        }
+        ImGui::EndTooltip();
+    }
+}
+
 void RenderStatusRow(AnimationPlayer& player) {
     const std::size_t sel = player.SelectedAnimIndex();
-    if (sel == static_cast<std::size_t>(-1)) return;
     const auto& clips = player.Clips();
-    if (sel >= clips.size()) return;
+    if (sel >= clips.size()) {
+        // Nothing could be selected: the warnings say why (keyframes that do not decode).
+        RenderWarnings(player.GetWarnings());
+        return;
+    }
 
     const auto& clip = clips[sel];
-    const uint32_t total = static_cast<uint32_t>(clip.duration * static_cast<float>(clip.fps));
-    ImGui::Text("frame %u/%u", player.CurrentFrame(), total);
+    ImGui::Text("frame %u/%ld", player.CurrentFrame(),
+                std::lround(clip.duration * static_cast<float>(clip.fps)));
 
     ImGui::SameLine();
     ImVec4 pbColor(0.60f, 0.65f, 0.75f, 1.0f);
@@ -163,20 +180,9 @@ void RenderStatusRow(AnimationPlayer& player) {
     }
     ImGui::TextColored(pbColor, "%s", pbLabel);
 
-    const auto& warnings = player.GetWarnings();
-    if (!warnings.empty()) {
+    if (!player.GetWarnings().empty()) {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(0.95f, 0.75f, 0.30f, 1.0f),
-                          "!  %zu warnings", warnings.size());
-        if (ImGui::IsItemHovered()) {
-            ImGui::BeginTooltip();
-            int maxShow = 10;
-            for (const auto& w : warnings) {
-                if (--maxShow < 0) { ImGui::Text("... (more)"); break; }
-                ImGui::TextUnformatted(w.c_str());
-            }
-            ImGui::EndTooltip();
-        }
+        RenderWarnings(player.GetWarnings());
     }
 }
 
@@ -213,7 +219,6 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
     const float panelW = Width(state);
     bool changed = false;
 
-    // Collapsed: just the chevron column.
     if (state.collapsed) {
         ImGui::BeginChild("##animpanel_collapsed",
                           ImVec2(panelW, panelHeight),
@@ -224,7 +229,6 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
         return changed;
     }
 
-    // Expanded layout: content on the LEFT, chevron (20 px) on the RIGHT edge.
     ImGui::BeginChild("##animpanel_expanded",
                       ImVec2(panelW, panelHeight),
                       false,
@@ -232,7 +236,6 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
 
     const float contentW = panelW - kCollapsedWidth - 4.0f;
 
-    // Content column (nested child to constrain width to contentW).
     ImGui::BeginChild("##animpanel_content",
                       ImVec2(contentW, panelHeight),
                       false,
@@ -242,7 +245,6 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
     if (names.empty()) {
         ImGui::TextDisabled("(no animations)");
     } else {
-        // Row 1: Play/Pause + Follow toggle + Speed
         RenderPlayPause(player);
         ImGui::SameLine();
         if (ImGui::Checkbox("Follow", &state.followModel)) {
@@ -257,8 +259,7 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
         ImGui::Separator();
         ImGui::TextDisabled("Animations");
 
-        // List: fills between header and the bottom rows.
-        // Reserve: 1 line (status) + 1 line (scrubber) + spacing.
+        // The list takes what the status row and the scrubber below it leave.
         const float bottomReserve = ImGui::GetFrameHeight() * 2.0f
                                   + ImGui::GetStyle().ItemSpacing.y * 3.0f;
         const float listH = ImGui::GetContentRegionAvail().y - bottomReserve;
@@ -269,13 +270,12 @@ bool RenderAnimationSidePanel(AnimationPlayer& player,
         RenderScrubber(player);
     }
 
-    ImGui::EndChild();   // end ##animpanel_content
+    ImGui::EndChild();
 
-    // Chevron column on the right edge.
     ImGui::SameLine(0.0f, 4.0f);
     changed |= RenderChevron(state, panelHeight);
 
-    ImGui::EndChild();   // end ##animpanel_expanded
+    ImGui::EndChild();
     return changed;
 }
 

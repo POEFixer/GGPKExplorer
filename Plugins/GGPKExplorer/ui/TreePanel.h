@@ -1,9 +1,8 @@
 #pragma once
 #include "../core/VirtualTree.h"
 #include "SaveFormat.h"
+#include "TreeSelection.h"
 #include <string>
-#include <cstdint>
-#include <set>
 #include <vector>
 #include <functional>
 
@@ -11,25 +10,26 @@ namespace GGPKExp {
 
 class TreePanel {
 public:
-    using SelectCallback = std::function<void(const TreeEntry& entry)>;
+    /// The user picked this entry: open it.
+    using SelectCallback = std::function<void(const SelectedEntry& entry)>;
 
     void SetTree(VirtualTree* tree) { m_tree = tree; }
     void SetOnSelect(SelectCallback cb) { m_onSelect = std::move(cb); }
     void Render(float width);
 
-    const std::string& GetSelectedPath() const { return m_selectedPath; }
+    /// Select exactly this entry (nothing when the tree has no such row).
     void SetSelectedPath(const std::string& path);
-    std::vector<std::string> GetSelectedPaths() const;
-    /// Nothing selected (the archive closed: the indices named entries of its tree).
+    /// The selected entries, a folder before what it holds.
+    std::vector<SelectedEntry> GetSelection() const { return m_selection.Sorted(); }
+    /// Nothing selected (the archive closes: the entries name records of it).
     void ClearSelection();
 
-    /// Request that the next render scroll to the currently selected path and
-    /// flash-highlight that row for ~1.5 seconds. Call AFTER SetSelectedPath().
+    /// The next render scrolls to the selected entry and flashes its row for 1.5 s: call it after
+    /// SetSelectedPath().
     void RevealSelected();
-    bool HasMultipleSelected() const { return m_selectedIndices.size() > 1; }
-    bool HasAnyDirSelected() const;
-    bool HasAnyFileSelected() const;
-    const std::set<int>& GetSelectedIndices() const { return m_selectedIndices; }
+
+    /// The entry the context menu was opened for: what its single-entry actions act on.
+    const SelectedEntry& ContextTarget() const { return m_context; }
 
     bool wantsExtractFile = false;
     bool wantsReplaceFile = false;
@@ -50,15 +50,23 @@ public:
 private:
     VirtualTree* m_tree = nullptr;  // non-owning, lifetime guaranteed by GGPKExplorer
     SelectCallback m_onSelect;
-    std::string m_selectedPath;
-    std::set<int> m_selectedIndices;
-    int m_lastClickedIndex = -1;
-    uint32_t m_contextMenuIndex = UINT32_MAX;
+    TreeSelection m_selection;
 
-    int    m_pendingRevealRow = -1;   // flat index to scroll to next render, -1 = none
-    int    m_highlightRow     = -1;   // row currently highlighted, -1 = none
-    double m_highlightEndTime = 0.0;  // ImGui::GetTime() epoch when highlight ends
+    // The context menu: its entry, and what the selection holds, gathered when it opens.
+    SelectedEntry m_context;
+    struct ContextFacts {
+        bool tables = false;          // a .datc64, or a folder that may hold one
+        bool textures = false;        // a .dds, or a folder
+        bool bookmarked = false;
+        bool notBookmarked = false;
+    };
+    ContextFacts m_contextFacts;
 
+    std::string m_revealPath;         // scrolled to by the next render, "" = nothing
+    std::string m_highlightPath;      // the row that flashes
+    double m_highlightEndTime = 0.0;  // in ImGui::GetTime() seconds
+
+    void OpenContextMenu(const TreeEntry& entry);
     void RenderContextMenu();
 };
 

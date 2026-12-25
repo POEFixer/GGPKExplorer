@@ -15,17 +15,16 @@ struct SchemaTable {
 
 class DatSchema {
 public:
-    // fs::path overload — Unicode-safe on Windows (native wide internally).
-    // Use this for paths that may contain non-ASCII (e.g. exe path with
-    // Cyrillic parent directory). path::string() would throw under the
-    // default C locale, so callers must avoid that conversion.
+    // Never pass path::string() on the way here: it goes through the ANSI code page and throws for
+    // a folder name that has no form in it.
     bool Load(const std::filesystem::path& jsonPath);
     bool IsLoaded() const { return m_loaded; }
     const SchemaTable* FindTable(const std::string& datFileName) const;
-    std::string GenerateSchemaText(const SchemaTable& table) const;
+    /// Every table, by its lower-case name.
+    const std::unordered_map<std::string, SchemaTable>& Tables() const { return m_tables; }
     const std::string& GetError() const { return m_error; }
-    // A load that could not finish (an exception, `what` its message or nullptr): not loaded,
-    // GetError() says so.
+    // Records a load that an exception ended (`what`: its message or nullptr): not loaded, the
+    // reason in GetError().
     void FailUnexpected(const char* what) {
         m_tables.clear();
         m_loaded = false;
@@ -37,9 +36,9 @@ private:
     bool m_loaded = false;
     std::string m_error;
     ColumnType ParseColumnType(const std::string& typeStr) const;
-    std::string TypeToString(const ColumnDef& col) const;
 };
 
-std::string ExtractTableName(const std::string& filePath);
+/// "Foo" for ".../Foo.datc64": the schema's table name of an archive path (UTF-8, '/').
+std::string ExtractTableName(const std::string& path);
 
 } // namespace GGPKExp

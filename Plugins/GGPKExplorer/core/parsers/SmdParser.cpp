@@ -6,96 +6,132 @@
 
 namespace GGPKExp { namespace Parsers {
 
-// Port of game's sub_7FF7A4DD87C0 — computes per-field byte offset inside a
-// vertex from the format bitmask. Field order is fixed by the game decoder
-// (verified from decompiled asm at 0x7FF7A4DD87C0). Names reflect the actual
-// D3D11 shader semantics — see semantic triples in sub_7FF7A4DD8A40.
-//
-// IMPORTANT: bit 0x008 in POE2 is TEXCOORD0 (the primary UV channel), NOT a
-// color field. The original reverse-engineering notes (based on another game)
-// mislabeled it as "Color" — verified by the sub_7FF7A4DD8A40 table entry
-// (b1=16, b2=5, b3=0) where b2=5 maps to "TEXCOORD" in the string pool at
-// 0x7FF7A6BE3200. This is why the parser already produced correct UVs for
-// the 99.7% of files in format 0x23C.
-SmdVertexLayout DecodeVertexLayout(uint32_t format) {
-    SmdVertexLayout L{};
-    L.format = format;
-    uint32_t off = 0;
-    if (format & 0x200) { L.posOff    = static_cast<int>(off); off += 12; }
-    if (format & 0x010) { L.normOff   = static_cast<int>(off); off += 4;  }
-    if (format & 0x020) { L.tanOff    = static_cast<int>(off); off += 4;  }
-    if (format & 0x008) { L.uv0Off    = static_cast<int>(off); off += 4;  }
-    if (format & 0x080) { L.uv1Off    = static_cast<int>(off); off += 8;  }
-    if (format & 0x100) { L.uv2Off    = static_cast<int>(off); off += 8;  }
-    if (format & 0x004) { L.boneIOff  = static_cast<int>(off);
-                          L.boneWOff  = static_cast<int>(off + 4); off += 8; }
-    if (format & 0x001) { L.color0Off = static_cast<int>(off); off += 4;  }
-    if (format & 0x002) { L.color1Off = static_cast<int>(off); off += 4;  }
-    if (format & 0x040) { L.color2Off = static_cast<int>(off); off += 4;  }
-    L.stride = off;
+namespace {
+
+// Byte offsets of the fields the viewer reads inside a vertex; -1 = not in this format.
+struct VertexLayout {
+    int posOff   = -1;
+    int normOff  = -1;
+    int uv0Off   = -1;
+    int boneIOff = -1;
+    int boneWOff = -1;
+    uint32_t stride = 0;
+};
+
+// Where each field stands in a vertex, from the format's bits. The order is that of the game's
+// decoder, the names are the shader semantics it binds the bits to (sub_7FF7A4DD87C0 and
+// sub_7FF7A4DD8A40 of version 0.4.0i). Bit 0x008 is the primary UV, not a color as notes on an
+// older game have it.
+VertexLayout DecodeVertexLayout(uint32_t format) {
+    VertexLayout L;
+    int off = 0;
+    if (format & 0x200) { L.posOff   = off; off += 12; }   // POSITION0:     3 floats
+    if (format & 0x010) { L.normOff  = off; off += 4;  }   // NORMAL0:       UBYTE4N
+    if (format & 0x020) {                   off += 4;  }   // TANGENT0:      UBYTE4N
+    if (format & 0x008) { L.uv0Off   = off; off += 4;  }   // TEXCOORD0:     2 halves, the primary UV
+    if (format & 0x080) {                   off += 8;  }   // TEXCOORD1:     secondary UV / lightmap
+    if (format & 0x100) {                   off += 8;  }   // TEXCOORD2
+    if (format & 0x004) { L.boneIOff = off;                // BLENDINDICES0, BLENDWEIGHT0
+                          L.boneWOff = off + 4; off += 8; }
+    if (format & 0x001) {                   off += 4;  }   // COLOR3 (gates the bone data behind the vertices)
+    if (format & 0x002) {                   off += 4;  }   // COLOR0
+    if (format & 0x040) {                   off += 4;  }   // COLOR4
+    L.stride = static_cast<uint32_t>(off);
     return L;
 }
 
-// Helper: read a single vertex honoring the per-field offsets supplied by the
-// layout. Fully format-aware port of the game decoder — no hardcoded offsets.
-// v.uvRaw gets TEXCOORD0 (bit 0x008), which for the dominant 0x23C format
-// lands at bytes 20-23; earlier "synthetic UV" was actually the real UV all
-// along. v.colorRaw takes the first available COLOR channel (0x001/0x002/
-// 0x040) — most POE2 meshes have none, but the field is there when needed.
-static SmdVertex ReadVertexAt(const uint8_t* data, size_t off,
-                              const SmdVertexLayout& L, size_t size) {
+// Reads one vertex at `src`, which holds a whole one.
+SmdVertex ReadVertex(const uint8_t* src, const VertexLayout& L) {
     SmdVertex v;
-    auto inRange = [&](int fieldOff, size_t n) {
-        return fieldOff >= 0 &&
-               off + static_cast<size_t>(fieldOff) + n <= size;
-    };
-
-    if (inRange(L.posOff, 12)) {
-        std::memcpy(&v.x, data + off + L.posOff,     4);
-        std::memcpy(&v.y, data + off + L.posOff + 4, 4);
-        std::memcpy(&v.z, data + off + L.posOff + 8, 4);
+    if (L.posOff >= 0) {
+        std::memcpy(&v.x, src + L.posOff,     4);
+        std::memcpy(&v.y, src + L.posOff + 4, 4);
+        std::memcpy(&v.z, src + L.posOff + 8, 4);
     }
-    if (inRange(L.normOff, 4)) {
-        v.nx = data[off + L.normOff + 0];
-        v.ny = data[off + L.normOff + 1];
-        v.nz = data[off + L.normOff + 2];
-        v.nw = data[off + L.normOff + 3];
+    if (L.normOff >= 0) {
+        v.nx = src[L.normOff + 0];
+        v.ny = src[L.normOff + 1];
+        v.nz = src[L.normOff + 2];
     }
-    if (inRange(L.tanOff, 4)) {
-        v.tx = data[off + L.tanOff + 0];
-        v.ty = data[off + L.tanOff + 1];
-        v.tz = data[off + L.tanOff + 2];
-        v.tw = data[off + L.tanOff + 3];
-    }
-    if (inRange(L.uv0Off, 4)) {
-        // TEXCOORD0 — 4 bytes = two half-floats (matches renderer's
-        // HalfToFloat(v.uvRaw[i]) consumption in MeshRenderer.cpp).
-        std::memcpy(&v.uvRaw[0], data + off + L.uv0Off,     2);
-        std::memcpy(&v.uvRaw[1], data + off + L.uv0Off + 2, 2);
-    }
-
-    // First available vertex-color channel, in game decoder order.
-    int colorPick = (L.color0Off >= 0) ? L.color0Off
-                  : (L.color1Off >= 0) ? L.color1Off
-                  : L.color2Off;
-    if (inRange(colorPick, 4)) {
-        std::memcpy(v.colorRaw, data + off + colorPick, 4);
-    }
-
-    // Bone block order in POE2: BLENDINDICES first (boneIOff), BLENDWEIGHT
-    // second (boneWOff). v.boneData preserves that packing (indices @0-3,
-    // weights @4-7) — what MeshRenderer.cpp's vertex-upload path consumes.
-    if (inRange(L.boneIOff, 4) && inRange(L.boneWOff, 4)) {
-        std::memcpy(v.boneData,     data + off + L.boneIOff, 4);
-        std::memcpy(v.boneData + 4, data + off + L.boneWOff, 4);
+    if (L.uv0Off >= 0) std::memcpy(v.uvRaw, src + L.uv0Off, 4);
+    if (L.boneIOff >= 0) {
+        std::memcpy(v.boneData,     src + L.boneIOff, 4);
+        std::memcpy(v.boneData + 4, src + L.boneWOff, 4);
     }
     return v;
 }
 
-// =====================================================================
-// Version 1-2: Real parser (sub_7FF7A6458A60)
-// =====================================================================
-static Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& result) {
+// The box around the vertices. Degenerate ones (FLT_MAX sentinels, NaN, Inf) are left out.
+void ComputeBounds(SmdMesh& mesh) {
+    constexpr float kMax = 1e6f;
+    bool first = true;
+    for (const SmdVertex& v : mesh.vertices) {
+        // The comparisons are false for NaN.
+        if (!(std::fabs(v.x) <= kMax && std::fabs(v.y) <= kMax && std::fabs(v.z) <= kMax)) continue;
+        const float pos[3] = { v.x, v.y, v.z };
+        for (int i = 0; i < 3; ++i) {
+            if (first || pos[i] < mesh.bboxMin[i]) mesh.bboxMin[i] = pos[i];
+            if (first || pos[i] > mesh.bboxMax[i]) mesh.bboxMax[i] = pos[i];
+        }
+        first = false;
+    }
+}
+
+// Bytes of one triangle's three indices: 16 bits each while they can number every vertex.
+constexpr size_t TriangleSize(uint32_t vertexCount) { return vertexCount > 0xFFFF ? 12 : 6; }
+
+// The triangles of a mesh, read into indices[]. One that names a vertex the mesh does not
+// have is left out: drawing it takes a wrong vertex or reads past the vertex buffer.
+class Triangles {
+public:
+    // `src` holds `count` triangles.
+    Triangles(const uint8_t* src, uint32_t count, uint32_t vertexCount, std::vector<uint32_t>& indices)
+        : m_count(count) {
+        const bool wide = TriangleSize(vertexCount) == 12;
+        indices.reserve(count * size_t{3});
+        for (uint32_t t = 0; t < count; ++t) {
+            uint32_t tri[3];
+            for (int i = 0; i < 3; ++i) {
+                if (wide) {
+                    std::memcpy(&tri[i], src, 4);
+                    src += 4;
+                } else {
+                    uint16_t idx;
+                    std::memcpy(&idx, src, 2);
+                    src += 2;
+                    tri[i] = idx;
+                }
+            }
+            if (tri[0] < vertexCount && tri[1] < vertexCount && tri[2] < vertexCount)
+                indices.insert(indices.end(), tri, tri + 3);
+            else
+                m_dropped.push_back(t);
+        }
+    }
+
+    // The range of indices[] that holds the file's triangles [first, end). Both are the
+    // file's word: cut to the triangles there are, so a range never leaves indices[].
+    SmdSubmeshRange Range(uint64_t first, uint64_t end) const {
+        SmdSubmeshRange r;
+        r.indexOffset = IndexOf(first);
+        const uint32_t indexEnd = IndexOf(end);
+        r.indexCount = indexEnd > r.indexOffset ? indexEnd - r.indexOffset : 0;
+        return r;
+    }
+
+private:
+    uint32_t IndexOf(uint64_t triangle) const {
+        const uint32_t t = static_cast<uint32_t>((std::min)(triangle, uint64_t{m_count}));
+        const auto before = std::lower_bound(m_dropped.begin(), m_dropped.end(), t) - m_dropped.begin();
+        return (t - static_cast<uint32_t>(before)) * 3;
+    }
+
+    uint32_t              m_count;
+    std::vector<uint32_t> m_dropped;   // ascending
+};
+
+// Versions 1 and 2: header, submesh table, submesh names, indices, vertices.
+Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& result) {
     size_t headerSize = (result.version == 1) ? 40 : 44;
     if (size < headerSize)
         return Result<SmdMesh>::Fail("File too small for v" + std::to_string(result.version) + " header");
@@ -105,76 +141,55 @@ static Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& r
 
     result.triangleCount = reader.Read<uint32_t>();
     result.vertexCount = reader.Read<uint32_t>();
-    result.boneCount = reader.Read<uint8_t>();
+    reader.Skip(1); // influences per vertex: 4 in every file
     result.blendCount = reader.Read<uint16_t>();
-    result.boneNameDataSize = reader.Read<uint32_t>();
-
-    // Bounding box: 4 floats at offset 16 (minX, maxX, minY, maxY)
-    result.bboxMin[0] = reader.Read<float>();
-    result.bboxMax[0] = reader.Read<float>();
-    result.bboxMin[1] = reader.Read<float>();
-    result.bboxMax[1] = reader.Read<float>();
-
-    // Z range from extra data
-    float z1 = reader.Read<float>();
-    float z2 = reader.Read<float>();
-    if (std::isfinite(z1) && std::isfinite(z2) && std::fabs(z1) < 10000 && std::fabs(z2) < 10000) {
-        result.bboxMin[2] = (std::min)(z1, z2);
-        result.bboxMax[2] = (std::max)(z1, z2);
-    }
+    const uint32_t nameBytes = reader.Read<uint32_t>();
+    // The rest of the header is the bounding box; the viewer's is made from the vertices.
 
     if (!reader.IsValid())
         return Result<SmdMesh>::Fail("Failed to read v" + std::to_string(result.version) + " header");
 
-    // Sanity checks
     if (result.vertexCount > 10000000 || result.triangleCount > 10000000)
         return Result<SmdMesh>::Fail("Unreasonable counts");
 
-    // Vertex stride: format 0x23C for v1 (= 32 bytes)
-    // or from header byte 40-43 | 0x238 for v2
-    uint32_t format = 0x23C; // v1 default
+    // A rig of effects can ship a mesh that declares nothing at all (258 files): no error.
+    if (result.vertexCount == 0)
+        return Result<SmdMesh>::Ok(std::move(result));
+
+    // Version 1 has one format (32 bytes), version 2 names its own.
+    uint32_t format = 0x23C;
     if (result.version == 2 && headerSize >= 44) {
         uint32_t hdrFormat = 0;
         std::memcpy(&hdrFormat, data + 40, 4);
         format = hdrFormat | 0x238;
     }
 
-    SmdVertexLayout layout = DecodeVertexLayout(format | 0x200);
-    uint32_t stride = layout.stride;
-    result.detectedStride = stride;
-    result.vertexLayout = layout;
+    const VertexLayout layout = DecodeVertexLayout(format | 0x200);
+    const size_t stride = layout.stride;
+    result.detectedStride = layout.stride;
 
-    // Compute data offsets
-    size_t blendBytes = result.blendCount * 8;
-    size_t boneNameBytes = result.boneNameDataSize;
-    size_t idxStride = (result.vertexCount > 0xFFFF) ? 12 : 6;
-    size_t idxBytes = result.triangleCount * idxStride;
+    size_t blendBytes = result.blendCount * size_t{8};
+    size_t idxBytes = result.triangleCount * TriangleSize(result.vertexCount);
     size_t vtxBytes = result.vertexCount * stride;
 
     size_t blendStart = headerSize;
-    size_t boneNameStart = blendStart + blendBytes;
-    size_t idxStart = boneNameStart + boneNameBytes;
+    size_t nameStart = blendStart + blendBytes;
+    size_t idxStart = nameStart + nameBytes;
     size_t vtxStart = idxStart + idxBytes;
 
-    // Parse the blend block as (nameLengthInBytes, firstTriangleIndex) pairs.
-    // Raw inspection of bittersoncorpse01.smd (v1, 4 submeshes) confirms:
-    //   blend[0] = (36, 0)   — "bandages_meshShape" = 18 chars * 2 bytes
-    //   blend[1] = (28, 211) — "body_meshShape"     = 14 chars * 2 bytes
-    //   blend[2] = (28, 3238)
-    //   blend[3] = (28, 4118)
-    //   sum of lengths = 120 = nameSize, names stored contiguously WITHOUT null separators.
-    //
-    // NOTE (2026-04-15): an earlier attempt to reinterpret field0 as a byte OFFSET
-    // and walk the name block as null-terminated strings failed — the real file
-    // has no null terminators. The length-based slicing below is correct; the
-    // `boneNames` field in SmdMesh stays empty until a proper IDA RE session
-    // reveals how V01/V02 local bone indices are actually resolved.
+    // Every size above is the file's word. Nothing is reserved or read before all of them
+    // fit in the file (the counts are bounded, so the sums cannot wrap).
+    if (vtxStart + vtxBytes > size)
+        return Result<SmdMesh>::Fail("Mesh data past the end of the file");
+
+    // The submesh table: the length of the name in bytes and the first triangle. The names stand one
+    // after another without separators.
     struct BlendEntry {
         uint32_t nameLenBytes;
         uint32_t firstTriIdx;
     };
     std::vector<BlendEntry> blendEntries;
-    if (result.blendCount > 0 && blendStart + blendBytes <= size) {
+    if (result.blendCount > 0) {
         blendEntries.reserve(result.blendCount);
         for (uint32_t i = 0; i < result.blendCount; ++i) {
             BlendEntry e{};
@@ -184,8 +199,7 @@ static Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& r
         }
     }
 
-    // Read a fixed-byte-length UTF-16LE slice starting at `off`. Printable ASCII
-    // only, matching the parser's conservative decoding policy.
+    // The printable ASCII characters of a piece of UTF-16LE text.
     auto readUtf16Ascii = [&](size_t off, size_t bytes) -> std::string {
         std::string s;
         s.reserve(bytes / 2);
@@ -199,10 +213,9 @@ static Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& r
         return s;
     };
 
-    // Slice name block by each submesh's declared length.
     {
-        size_t cursor = boneNameStart;
-        const size_t nameEnd = boneNameStart + boneNameBytes;
+        size_t cursor = nameStart;
+        const size_t nameEnd = nameStart + nameBytes;
         result.submeshNames.reserve(blendEntries.size());
         for (const auto& e : blendEntries) {
             if (cursor >= nameEnd) break;
@@ -212,90 +225,32 @@ static Result<SmdMesh> ParseSmdV1V2(const uint8_t* data, size_t size, SmdMesh& r
         }
     }
 
-    // Legacy aggregate — first submesh name, or whole-block concat when no blend
-    // entries were present.
-    if (!result.submeshNames.empty()) {
-        result.submeshName = result.submeshNames.front();
-    } else {
-        result.submeshName = readUtf16Ascii(boneNameStart, boneNameBytes);
-    }
+    const Triangles triangles(data + idxStart, result.triangleCount, result.vertexCount, result.indices);
 
-    // Read index data (16-bit or 32-bit depending on vertex count)
-    if (idxStart + idxBytes <= size) {
-        result.indices.reserve(result.triangleCount * 3);
-        if (idxStride == 6) {
-            // 16-bit indices
-            for (uint32_t i = 0; i < result.triangleCount * 3; i++) {
-                uint16_t idx;
-                std::memcpy(&idx, data + idxStart + i * 2, 2);
-                result.indices.push_back(static_cast<uint32_t>(idx));
-            }
-        } else {
-            // 32-bit indices (idxStride == 12)
-            for (uint32_t i = 0; i < result.triangleCount * 3; i++) {
-                uint32_t idx;
-                std::memcpy(&idx, data + idxStart + i * 4, 4);
-                result.indices.push_back(idx);
-            }
-        }
-    }
+    result.vertices.reserve(result.vertexCount);
+    for (uint32_t i = 0; i < result.vertexCount; i++)
+        result.vertices.push_back(ReadVertex(data + vtxStart + i * stride, layout));
 
-    // Read vertex data
-    if (vtxStart + vtxBytes <= size) {
-        result.vertices.reserve(result.vertexCount);
-        for (uint32_t i = 0; i < result.vertexCount; i++) {
-            result.vertices.push_back(ReadVertexAt(data, vtxStart + i * stride, layout, size));
-        }
-    } else if (vtxStart < size) {
-        // Partial read
-        uint32_t availVerts = static_cast<uint32_t>((size - vtxStart) / stride);
-        result.vertices.reserve(availVerts);
-        for (uint32_t i = 0; i < availVerts; i++) {
-            size_t off = vtxStart + i * stride;
-            if (off + 12 > size) break;
-            result.vertices.push_back(ReadVertexAt(data, off, layout, size));
-        }
-    }
+    // The submeshes share the vertices; each is a slice of the indices.
+    result.submeshRanges.reserve((std::max)(blendEntries.size(), size_t{1}));
+    for (size_t i = 0; i < blendEntries.size(); ++i)
+        result.submeshRanges.push_back(triangles.Range(
+            blendEntries[i].firstTriIdx,
+            i + 1 < blendEntries.size() ? blendEntries[i + 1].firstTriIdx : result.triangleCount));
+    if (blendEntries.empty())   // no blend block: one submesh
+        result.submeshRanges.push_back(triangles.Range(0, result.triangleCount));
 
-    if (result.vertices.empty())
-        return Result<SmdMesh>::Fail("No vertex data found at computed offset");
-
-    // Build per-submesh index ranges from the blend block. All submeshes share
-    // the single vertex buffer in v01/v02 — only the index slice differs, which
-    // is enough to bind different materials per submesh at draw time.
-    const uint32_t totalIndices = static_cast<uint32_t>(result.indices.size());
-    const uint32_t totalVerts   = static_cast<uint32_t>(result.vertices.size());
-    if (!blendEntries.empty()) {
-        result.submeshRanges.reserve(blendEntries.size());
-        for (size_t i = 0; i < blendEntries.size(); ++i) {
-            SmdSubmeshRange r;
-            r.indexOffset  = blendEntries[i].firstTriIdx * 3;
-            uint32_t nextStart = (i + 1 < blendEntries.size())
-                ? blendEntries[i + 1].firstTriIdx * 3
-                : totalIndices;
-            r.indexCount   = (nextStart > r.indexOffset) ? nextStart - r.indexOffset : 0;
-            r.vertexOffset = 0;
-            r.vertexCount  = totalVerts;
-            result.submeshRanges.push_back(r);
-        }
-    } else {
-        // No blend block — fall back to the old single-submesh contract.
-        SmdSubmeshRange r;
-        r.indexOffset = 0;
-        r.indexCount  = totalIndices;
-        r.vertexOffset = 0;
-        r.vertexCount  = totalVerts;
-        result.submeshRanges.push_back(r);
-    }
-
+    result.triangleCount = static_cast<uint32_t>(result.indices.size() / 3);
     return Result<SmdMesh>::Ok(std::move(result));
 }
 
-// =====================================================================
-// Version 3+ / 9+: DOLm format (parsed by sub_7FF7A645D780)
-// =====================================================================
-static Result<SmdMesh> ParseSmdDOLm(const uint8_t* data, size_t size, SmdMesh& result) {
-    // Scan for "DOLm" magic -- don't hardcode offset (varies by version/pre-header)
+// Version 3 on, the DOLm format. Behind its header: a table with the triangle and vertex count of
+// each level of detail, then the levels one after another, the most detailed first:
+//   per submesh { uint32 first index, uint32 index count }, indices, vertices,
+//   and data the viewer has no use for (per submesh with vertex colors, adjacency).
+// Only the most detailed level is read: that is the model, the others are coarser copies.
+Result<SmdMesh> ParseSmdDOLm(const uint8_t* data, size_t size, SmdMesh& result) {
+    // The DOLm header starts at another place in each version.
     size_t dolmOffset = 0;
     bool dolmFound = false;
     size_t maxScan = (std::min)(size, static_cast<size_t>(512));
@@ -315,155 +270,65 @@ static Result<SmdMesh> ParseSmdDOLm(const uint8_t* data, size_t size, SmdMesh& r
     // DOLm header (13 bytes):
     // [0-3]  "DOLm" magic
     // [4-5]  uint16 dolm_version
-    // [6]    uint8  submesh_count
-    // [7-8]  uint16 bone_data_entry_count
+    // [6]    uint8  level count
+    // [7-8]  uint16 submesh count (the same in every level)
     // [9-12] uint32 vertex_format_bitmask
-    uint16_t dolmVersion;
-    std::memcpy(&dolmVersion, data + dolmOffset + 4, 2);
-    uint8_t submeshCount = data[dolmOffset + 6];
-    uint16_t boneDataEntryCount;
-    std::memcpy(&boneDataEntryCount, data + dolmOffset + 7, 2);
+    std::memcpy(&result.dolmVersion, data + dolmOffset + 4, 2);
+    result.levelCount = data[dolmOffset + 6];
+    uint16_t submeshCount;
+    std::memcpy(&submeshCount, data + dolmOffset + 7, 2);
     uint32_t vertexFormat;
     std::memcpy(&vertexFormat, data + dolmOffset + 9, 4);
-    vertexFormat |= 0x200;
 
-    // Store DOLm diagnostic info
-    result.dolmOffset = static_cast<uint32_t>(dolmOffset);
-    result.dolmVersion = dolmVersion;
-    result.boneDataEntryCount = boneDataEntryCount;
-    result.submeshCount = submeshCount;
+    const VertexLayout layout = DecodeVertexLayout(vertexFormat | 0x200);
+    const size_t stride = layout.stride;
+    result.detectedStride = layout.stride;
 
-    SmdVertexLayout layout = DecodeVertexLayout(vertexFormat);
-    uint32_t stride = layout.stride;
-    result.detectedStride = stride;
-    result.vertexLayout = layout;
+    size_t cursor = dolmOffset + 13;
+    const uint8_t* const levels = data + cursor;
+    if (result.levelCount * size_t{8} > size - cursor)
+        return Result<SmdMesh>::Fail("The table of detail levels is past the end of the file");
+    cursor += result.levelCount * size_t{8};
+    if (result.levelCount == 0)
+        return Result<SmdMesh>::Ok(std::move(result));   // declares no geometry
 
-    size_t tableOff = dolmOffset + 13;
-    if (tableOff + submeshCount * 8 > size)
-        return Result<SmdMesh>::Fail("Submesh table past end");
+    uint32_t triangleCount;
+    std::memcpy(&triangleCount, levels, 4);
+    std::memcpy(&result.vertexCount, levels + 4, 4);
 
-    // Read all submeshes sequentially
-    if (submeshCount > 0) {
-        // First pass: read submesh table to compute totals
-        uint32_t totalTris = 0, totalVerts = 0;
-        struct SubInfo { uint32_t tris; uint32_t verts; };
-        std::vector<SubInfo> subInfos(submeshCount);
-        for (uint8_t s = 0; s < submeshCount; ++s) {
-            std::memcpy(&subInfos[s].tris, data + tableOff + s * 8, 4);
-            std::memcpy(&subInfos[s].verts, data + tableOff + s * 8 + 4, 4);
-            totalTris += subInfos[s].tris;
-            totalVerts += subInfos[s].verts;
-        }
-        result.triangleCount = totalTris;
-        result.vertexCount = totalVerts;
+    // In 64 bits: the counts are the file's word, nothing is reserved or read before all they ask
+    // for fits in the file.
+    const uint64_t indexBytes = uint64_t{triangleCount} * TriangleSize(result.vertexCount);
+    const uint64_t needed = uint64_t{submeshCount} * 8 + indexBytes + uint64_t{result.vertexCount} * stride;
+    if (needed > size - cursor)
+        return Result<SmdMesh>::Fail("Mesh data past the end of the file");
 
-        result.indices.reserve(totalTris * 3);
-        result.vertices.reserve(totalVerts);
+    const uint8_t* const submeshes = data + cursor;
+    const uint8_t* const indices   = submeshes + submeshCount * size_t{8};
+    const uint8_t* const vertices  = indices + indexBytes;
 
-        // Second pass: read data for each submesh sequentially
-        size_t cursor = tableOff + submeshCount * 8;
-        uint32_t runningIdxOff = 0;
-        uint32_t runningVtxOff = 0;
+    const Triangles triangles(indices, triangleCount, result.vertexCount, result.indices);
+    result.triangleCount = static_cast<uint32_t>(result.indices.size() / 3);
 
-        for (uint8_t s = 0; s < submeshCount; ++s) {
-            uint32_t sTris = subInfos[s].tris;
-            uint32_t sVerts = subInfos[s].verts;
-            uint32_t idxEntrySize = (sVerts > 0xFFFF) ? 12 : 6;
-            size_t idxBytes = sTris * idxEntrySize;
-            size_t vtxBytes = sVerts * stride;
+    result.vertices.reserve(result.vertexCount);
+    for (uint32_t i = 0; i < result.vertexCount; ++i)
+        result.vertices.push_back(ReadVertex(vertices + i * stride, layout));
 
-            // Step 1: Skip bone entry table (8 bytes per bone entry)
-            cursor += boneDataEntryCount * 8;
-
-            SmdSubmeshRange range;
-            range.indexOffset = runningIdxOff;
-            range.indexCount = sTris * 3;
-            range.vertexOffset = runningVtxOff;
-            range.vertexCount = sVerts;
-
-            // Step 2: Read indices (rebased to global vertex array)
-            if (cursor + idxBytes <= size) {
-                for (uint32_t t = 0; t < sTris; ++t) {
-                    size_t tOff = cursor + t * idxEntrySize;
-                    for (int i = 0; i < 3; ++i) {
-                        if (idxEntrySize == 6) {
-                            uint16_t idx;
-                            std::memcpy(&idx, data + tOff + i * 2, 2);
-                            result.indices.push_back(static_cast<uint32_t>(idx) + runningVtxOff);
-                        } else {
-                            uint32_t idx32;
-                            std::memcpy(&idx32, data + tOff + i * 4, 4);
-                            result.indices.push_back(idx32 + runningVtxOff);
-                        }
-                    }
-                }
-            }
-            cursor += idxBytes;
-
-            // Read vertices
-            if (cursor + vtxBytes <= size) {
-                for (uint32_t i = 0; i < sVerts; ++i) {
-                    result.vertices.push_back(ReadVertexAt(data, cursor + i * stride, layout, size));
-                }
-            }
-            cursor += vtxBytes;
-
-            // Step 4: Skip full bone data (per-submesh, after vertex data).
-            // IDA sub_7FF7A645D010 at 0x7FF7A645D295 performs this skip only
-            // when bit 0x001 is set in the format bitmask — the `jnb
-            // [rsp+0x64], ecx` compares that field's offset against stride and
-            // jumps past the skip when it is absent. The bit represents the
-            // COLOR3 channel in POE2's shader binding (verified against the
-            // semantic table in sub_7FF7A4DD8A40) — earlier notes labeled it
-            // "Extra0". An unconditional skip desynchronizes submesh N+1 by
-            // bones*40 (v<3) or bones*36 (v>=3).
-            const bool hasColor3 = (vertexFormat & 0x001) != 0;
-            if (hasColor3 && boneDataEntryCount > 0) {
-                size_t boneEntrySize = (dolmVersion >= 3) ? 36 : 40;
-                cursor += static_cast<size_t>(boneDataEntryCount) * boneEntrySize;
-            }
-
-            // Step 5: Skip adjacency data (DOLm version >= 4)
-            if (dolmVersion >= 4 && cursor + 4 <= size) {
-                uint32_t adjSize;
-                std::memcpy(&adjSize, data + cursor, 4);
-                cursor += 4;
-                if (adjSize > 0) {
-                    size_t adjEntrySize = (sVerts > 0xFFFF) ? 4 : 2;
-                    cursor += static_cast<size_t>(adjSize) * adjSize * adjEntrySize;
-                }
-            }
-
-            result.submeshRanges.push_back(range);
-            runningIdxOff += sTris * 3;
-            runningVtxOff += sVerts;
-        }
-
-        // Compute bounding box -- skip degenerate vertices (FLT_MAX sentinels, NaN, Inf)
-        if (!result.vertices.empty()) {
-            constexpr float kMax = 1e6f;
-            bool init = false;
-            for (const auto& vt : result.vertices) {
-                if (!std::isfinite(vt.x) || !std::isfinite(vt.y) || !std::isfinite(vt.z)) continue;
-                if (std::fabs(vt.x) > kMax || std::fabs(vt.y) > kMax || std::fabs(vt.z) > kMax) continue;
-                if (!init) {
-                    result.bboxMin[0] = result.bboxMax[0] = vt.x;
-                    result.bboxMin[1] = result.bboxMax[1] = vt.y;
-                    result.bboxMin[2] = result.bboxMax[2] = vt.z;
-                    init = true; continue;
-                }
-                if (vt.x < result.bboxMin[0]) result.bboxMin[0] = vt.x;
-                if (vt.x > result.bboxMax[0]) result.bboxMax[0] = vt.x;
-                if (vt.y < result.bboxMin[1]) result.bboxMin[1] = vt.y;
-                if (vt.y > result.bboxMax[1]) result.bboxMax[1] = vt.y;
-                if (vt.z < result.bboxMin[2]) result.bboxMin[2] = vt.z;
-                if (vt.z > result.bboxMax[2]) result.bboxMax[2] = vt.z;
-            }
-        }
+    result.submeshRanges.reserve((std::max)(submeshCount, uint16_t{1}));
+    for (uint32_t s = 0; s < submeshCount; ++s) {
+        uint32_t firstIndex, indexCount;
+        std::memcpy(&firstIndex, submeshes + s * 8, 4);
+        std::memcpy(&indexCount, submeshes + s * 8 + 4, 4);
+        result.submeshRanges.push_back(
+            triangles.Range(firstIndex / 3, (uint64_t{firstIndex} + indexCount) / 3));
     }
+    if (submeshCount == 0)
+        result.submeshRanges.push_back(triangles.Range(0, triangleCount));
 
     return Result<SmdMesh>::Ok(std::move(result));
 }
+
+} // anonymous namespace
 
 Result<SmdMesh> ParseSmd(const uint8_t* data, size_t size) {
     if (!data || size < 40)
@@ -472,12 +337,11 @@ Result<SmdMesh> ParseSmd(const uint8_t* data, size_t size) {
     SmdMesh result;
     result.version = data[0];
 
-    if (result.version == 1 || result.version == 2)
-        return ParseSmdV1V2(data, size, result);
-    else if (result.version >= 3)
-        return ParseSmdDOLm(data, size, result);
-    else
-        return Result<SmdMesh>::Fail("Unknown version: " + std::to_string(result.version));
+    if (result.version == 0)
+        return Result<SmdMesh>::Fail("Unknown version: 0");
+    auto parsed = result.version <= 2 ? ParseSmdV1V2(data, size, result) : ParseSmdDOLm(data, size, result);
+    if (parsed) ComputeBounds(parsed.value);
+    return parsed;
 }
 
 }} // namespace GGPKExp::Parsers

@@ -1,4 +1,5 @@
 #include "ContentPanel.h"
+#include "QuickMatch.h"   // AsciiLowered
 #include "SchemaGate.h"
 #include "UiText.h"
 #include "../core/TextEncoding.h"
@@ -16,10 +17,7 @@
 
 namespace GGPKExp {
 
-// ---------------------------------------------------------------------------
-// InitViewers — called once from SetD3DDevice when D3D device first available
-// ---------------------------------------------------------------------------
-
+// Returns at once when the viewers exist.
 void ContentPanel::InitViewers()
 {
     if (m_viewersInitialized)
@@ -31,10 +29,6 @@ void ContentPanel::InitViewers()
     m_viewers[FileType::MatTable]    = std::make_unique<MatTableViewer>();
     m_viewers[FileType::TerrainMeta] = std::make_unique<MtpViewer>();
 
-    // Shader uses the same TextViewer — store a second entry pointing to the
-    // Text viewer. We cannot share ownership, so Shader maps to Text at lookup time.
-    // (Handled in GetViewer() fallback, not stored separately.)
-
     auto imgViewer = std::make_unique<ImageViewer>();
     if (m_device)
         imgViewer->Initialize(m_device);
@@ -45,13 +39,9 @@ void ContentPanel::InitViewers()
         datViewer->SetSchema(m_schema);
     if (m_taskRunner)
         datViewer->SetTaskRunner(m_taskRunner);
-    if (m_tree)
-        datViewer->SetTree(m_tree);
     if (m_manager)
         datViewer->SetGGPKManager(m_manager);
     datViewer->SetFA6Available(m_fa6Available);
-    // Phase 7 / T23 — push the persisted editor panel width into the new viewer
-    // so the pane appears at the user's last-dragged size on first open.
     datViewer->SetDatEditorPanelWidth(m_cachedDatEditorPanelWidth);
     m_viewers[FileType::Dat] = std::move(datViewer);
 
@@ -62,12 +52,11 @@ void ContentPanel::InitViewers()
     if (m_uiSettings) psgViewer->SetUiSettings(m_uiSettings);
     m_viewers[FileType::SkillTree] = std::move(psgViewer);
 
-    // The model view: .sm / .smd / .ast and .aoc (FileType::Aoc uses it too).
+    // The model view: .sm / .smd / .ast and .ao (FileType::Aoc uses it too).
     auto meshViewer = std::make_unique<MeshViewer>();
     if (m_device)
         meshViewer->Initialize(m_device);
     meshViewer->SetManager(m_manager);
-    // Apply cached animation settings (set before viewer existed).
     if (m_animPanelState)
         meshViewer->SetAnimPanelState(m_animPanelState);
     if (m_viewSettings)
@@ -78,13 +67,16 @@ void ContentPanel::InitViewers()
         meshViewer->SetPlaybackSpeed(m_initialPlaybackSpeed);
     m_viewers[FileType::Mesh] = std::move(meshViewer);
 
+    GetTextViewer()->SetOnSave([this](const std::string& text, std::string* error) {
+        const TextViewer* tv = GetTextViewer();
+        return WriteShown(EncodeFromUtf8(text, tv->GetOriginalEncoding(), tv->OriginalHadBom()), FileType::Text, error);
+    });
+    GetDatViewer()->SetOnSave([this](const std::vector<uint8_t>& data, std::string* error) {
+        return WriteShown(data, FileType::Dat, error);
+    });
+
     m_viewersInitialized = true;
 }
-
-// ---------------------------------------------------------------------------
-// Animation settings forwarders — dispatch to MeshViewer.
-// Cached when viewers don't exist yet; applied on InitViewers().
-// ---------------------------------------------------------------------------
 
 void ContentPanel::SetAnimPanelState(GGPKExp::AnimationPanelState* state)
 {
@@ -121,8 +113,6 @@ void ContentPanel::SetInitialPlaybackSpeed(float s)
 void ContentPanel::SetPlaybackSpeedPtr(float* ptr)
 {
     m_playbackSpeedPtr = ptr;
-    // Propagate to active viewers if they already exist. Pattern mirrors
-    // SetAnimPanelState above.
     if (auto* mv = dynamic_cast<MeshViewer*>(GetViewer(FileType::Mesh)))
         mv->SetPlaybackSpeedPtr(ptr);
 }
@@ -139,10 +129,8 @@ void ContentPanel::SetDatSchema(DatSchema* schema)
 {
     const bool changed = schema != m_schema;
     m_schema = schema;
-    // Forward to the viewers that exist (otherwise InitViewers picks up the
-    // cached m_schema pointer on first lazy-init). A replaced schema stays
-    // alive (GGPKExplorer keeps every one), so a viewer's or a worker's table
-    // from the old one stays valid until it reloads.
+    // A replaced schema stays alive (GGPKExplorer keeps every one), so a viewer's or a worker's
+    // table from it stays valid.
     if (auto* pv = dynamic_cast<PsgViewer*>(GetViewer(FileType::SkillTree))) {
         pv->SetContext(m_manager, m_schema, m_device, m_taskRunner);
     }
@@ -153,6 +141,15 @@ void ContentPanel::SetDatSchema(DatSchema* schema)
     if (changed) SchemaGate::OnSchemaChanged(m_viewerLoaded, dv && dv->HasPendingEdits());
 }
 
+void ContentPanel::SetTaskRunner(AsyncTaskRunner* runner)
+{
+    m_taskRunner = runner;
+    if (auto* dv = GetDatViewer())
+        dv->SetTaskRunner(runner);
+    if (auto* pv = dynamic_cast<PsgViewer*>(GetViewer(FileType::SkillTree)))
+        pv->SetContext(m_manager, m_schema, m_device, runner);
+}
+
 bool ContentPanel::SchemaReady() const
 {
     return m_schema && m_schema->IsLoaded();
@@ -161,23 +158,10 @@ bool ContentPanel::SchemaReady() const
 void ContentPanel::SetFA6Available(bool available)
 {
     m_fa6Available = available;
-    // Forward to DatViewer if it's already been created. Otherwise InitViewers
-    // will pick up the cached m_fa6Available value during lazy creation.
     if (auto* dv = GetDatViewer())
         dv->SetFA6Available(available);
 }
 
-// ---------------------------------------------------------------------------
-// Phase 7 / T23 — persisted DatViewer editor panel width.
-//
-// Writer (plugin → viewer): cache value, and if viewer already exists push it
-// in live. On the next DatViewer load nothing further is needed — InitViewers
-// reads the cached value and calls SetDatEditorPanelWidth directly.
-//
-// Reader (viewer → plugin): if the viewer exists return its live width; else
-// return the cached value. This covers the shutdown case where SaveSettings
-// runs before any .datc64 was ever opened.
-// ---------------------------------------------------------------------------
 void ContentPanel::SetDatEditorPanelWidth(float w)
 {
     m_cachedDatEditorPanelWidth = w;
@@ -194,16 +178,12 @@ float ContentPanel::GetDatEditorPanelWidth() const
     return m_cachedDatEditorPanelWidth;
 }
 
-// ---------------------------------------------------------------------------
-// SetD3DDevice — stores device, initializes viewers if first call
-// ---------------------------------------------------------------------------
-
 void ContentPanel::SetD3DDevice(ID3D11Device* device)
 {
     m_device = device;
     InitViewers();
 
-    // If viewers already existed (re-init), update device-dependent viewers
+    // The viewers of an earlier call have the device of that time.
     if (auto* iv = dynamic_cast<ImageViewer*>(GetViewer(FileType::Image)))
         iv->Initialize(device);
     if (auto* mv = dynamic_cast<MeshViewer*>(GetViewer(FileType::Mesh))) {
@@ -211,23 +191,6 @@ void ContentPanel::SetD3DDevice(ID3D11Device* device)
         mv->SetManager(m_manager);
     }
 }
-
-// ---------------------------------------------------------------------------
-// SetVirtualTree — stores tree pointer and propagates to tree-aware viewers.
-// Called after GGPK load (post-InitViewers), so existing viewers must be
-// updated so hyperlink validation works for freshly loaded DATs.
-// ---------------------------------------------------------------------------
-
-void ContentPanel::SetVirtualTree(VirtualTree* tree)
-{
-    m_tree = tree;
-    if (auto* dv = GetDatViewer())
-        dv->SetTree(tree);
-}
-
-// ---------------------------------------------------------------------------
-// Typed accessors
-// ---------------------------------------------------------------------------
 
 TextViewer* ContentPanel::GetTextViewer()
 {
@@ -241,6 +204,11 @@ bool ContentPanel::IsDatReferenceScanRunning() const
     return it != m_viewers.end() && static_cast<const DatViewer*>(it->second.get())->IsReferenceScanRunning();
 }
 
+void ContentPanel::CancelDatReferenceScan()
+{
+    if (IsDatReferenceScanRunning()) GetDatViewer()->CancelReferenceScan();
+}
+
 DatViewer* ContentPanel::GetDatViewer()
 {
     auto it = m_viewers.find(FileType::Dat);
@@ -249,7 +217,6 @@ DatViewer* ContentPanel::GetDatViewer()
 
 IViewer* ContentPanel::GetViewer(FileType type)
 {
-    // Shader files use the Text viewer
     if (type == FileType::Shader)
         type = FileType::Text;
 
@@ -257,56 +224,29 @@ IViewer* ContentPanel::GetViewer(FileType type)
     if (it != m_viewers.end())
         return it->second.get();
 
-    // Fallback to hex for unknown types
     it = m_viewers.find(FileType::Binary);
     return it != m_viewers.end() ? it->second.get() : nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// LoadFile — called when the user selects a new tree entry
-// ---------------------------------------------------------------------------
-
 void ContentPanel::LoadFile(const std::string& path, const std::string& name,
                              int64_t size, FileType type, void* nodePtr)
 {
-    // Check if TextViewer has unsaved changes
-    if (auto* tv = GetTextViewer()) {
-        if (tv->HasUnsavedChanges()) {
-            m_pendingPath = path;
-            m_pendingName = name;
-            m_pendingSize = size;
-            m_pendingType = type;
-            m_pendingNodePtr = nodePtr;
-            m_showSavePrompt = true;
-            return;
-        }
-    }
-    DoLoadFile(path, name, size, type, nodePtr);
-}
-
-void ContentPanel::DoLoadFile(const std::string& path, const std::string& name,
-                               int64_t size, FileType type, void* nodePtr)
-{
     m_currentPath    = path;
     m_currentName    = name;
-    m_currentSize    = size;
     m_currentType    = type;
     m_currentNodePtr = nodePtr;
 
-    // Discard previous data
     m_fileData.clear();
     m_dataLoaded = false;
     m_loadError.clear();
     m_loadErrorKey = nullptr;
 
-    // Reset all per-viewer loaded flags
     m_viewerLoaded.clear();
 
-    // Clear viewers that hold state
     for (auto& [ft, viewer] : m_viewers)
         viewer->Clear();
 
-    // Populate properties (metadata known without reading the file)
+    // What is known without reading the file
     m_properties             = FileProperties{};
     m_properties.name        = name;
     m_properties.fullPath    = path;
@@ -315,8 +255,10 @@ void ContentPanel::DoLoadFile(const std::string& path, const std::string& name,
 
     m_tabSelectionApplied = false;
     m_isLikelyText = false;
+    m_editorFocused = false;
     m_deferredScrollLine = -1;
     m_deferredScrollRow = -1;
+    m_deferredTopLine = -1;
     switch (type) {
     case FileType::Image:         m_defaultTab = DefaultTab::Image; break;
     case FileType::Dat:           m_defaultTab = DefaultTab::Dat;   break;
@@ -328,11 +270,12 @@ void ContentPanel::DoLoadFile(const std::string& path, const std::string& name,
     case FileType::TerrainMeta:   m_defaultTab = DefaultTab::TerrainMeta; break;
     case FileType::MatTable:      m_defaultTab = DefaultTab::MatTable; break;
     case FileType::SkillTree:     m_defaultTab = DefaultTab::SkillTree; break;
-    case FileType::Aoc:           m_defaultTab = DefaultTab::Mesh; break;
+    // Half of the .ao files name no model: they open as text, with the Model tab beside it.
+    case FileType::Aoc:           m_defaultTab = DefaultTab::Text; break;
     default:                      m_defaultTab = DefaultTab::Hex;   break;
     }
 
-    // Special case: mat_table.dat is not a standard .dat table
+    // mat_table.dat is no DAT table, whatever its extension says.
     if (m_currentType == FileType::Dat) {
         std::string lower = name;
         std::transform(lower.begin(), lower.end(), lower.begin(), ::tolower);
@@ -343,20 +286,19 @@ void ContentPanel::DoLoadFile(const std::string& path, const std::string& name,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Clear — reset to empty state
-// ---------------------------------------------------------------------------
-
 void ContentPanel::Clear()
 {
     m_currentPath.clear();
     m_currentName.clear();
     m_currentType    = FileType::Unknown;
     m_currentNodePtr = nullptr;
-    m_currentSize    = 0;
     m_fileData.clear();
     m_dataLoaded  = false;
     m_isLikelyText = false;
+    m_editorFocused = false;
+    m_deferredScrollLine = -1;
+    m_deferredScrollRow = -1;
+    m_deferredTopLine = -1;
     m_defaultTab = DefaultTab::None;
     m_tabSelectionApplied = false;
     m_loadError.clear();
@@ -364,17 +306,11 @@ void ContentPanel::Clear()
     m_properties  = FileProperties{};
     pendingNavigatePath.clear();
     pendingNavigateRow = -1;
-    navNotFoundPath.clear();
 
-    // Clear all viewers
     for (auto& [ft, viewer] : m_viewers)
         viewer->Clear();
     m_viewerLoaded.clear();
 }
-
-// ---------------------------------------------------------------------------
-// EnsureDataLoaded — lazy read from GGPK
-// ---------------------------------------------------------------------------
 
 void ContentPanel::EnsureDataLoaded()
 {
@@ -387,29 +323,137 @@ void ContentPanel::EnsureDataLoaded()
         return;
     }
 
-    m_isLoading = true;
     auto readResult = m_manager->ReadFile(m_currentNodePtr);
-    m_isLoading = false;
 
     if (!readResult) {
         m_loadError = readResult.error;
     } else {
         m_fileData = std::move(readResult.value);
-        if (m_fileData.empty() && m_currentSize > 0)
+        // The record's size now, not at the open: a file may have been replaced by an empty one.
+        if (m_fileData.empty() && GGPKManager::GetFileSize(m_currentNodePtr) > 0)
             SetOwnLoadError(I18n::Key("content_decompress_failed"));
-        // size==0 is a legitimately empty file — no error
     }
 
     m_dataLoaded = true;
 }
 
-// ---------------------------------------------------------------------------
-// Render — draws the right-panel content for the selected file
-// ---------------------------------------------------------------------------
+// A tab's viewer gets the file the first time it is drawn.
+void ContentPanel::EnsureViewerLoaded(FileType type)
+{
+    if (m_viewerLoaded[type])
+        return;
+    m_viewerLoaded[type] = true;
+
+    EnsureDataLoaded();
+    IViewer* viewer = GetViewer(type);
+    if (!m_loadError.empty() || !viewer)
+        return;
+
+    if (type == FileType::Mesh)
+        static_cast<MeshViewer*>(viewer)->SetManager(m_manager);
+    try {
+        // A model finds its other files next to its own path.
+        viewer->LoadData(std::vector<uint8_t>(m_fileData), type == FileType::Mesh ? m_currentPath : m_currentName);
+    } catch (...) {
+        SetOwnLoadError(type == FileType::Text ? I18n::Key("content_text_load_failed")
+                                               : I18n::Key("content_view_failed"));
+        return;
+    }
+
+    // A jump that came before the file was read.
+    if (type == FileType::Text) {
+        auto* tv = static_cast<TextViewer*>(viewer);
+        if (m_deferredScrollLine >= 0) tv->ScrollToLine(m_deferredScrollLine);
+        else if (m_deferredTopLine >= 0) tv->ShowFromLine(m_deferredTopLine);
+        m_deferredScrollLine = -1;
+        m_deferredTopLine = -1;
+    } else if (type == FileType::Dat && m_deferredScrollRow >= 0) {
+        static_cast<DatViewer*>(viewer)->ScrollToRow(m_deferredScrollRow);
+        m_deferredScrollRow = -1;
+    }
+}
+
+bool ContentPanel::HasUnsavedEdits() const
+{
+    const auto text = m_viewers.find(FileType::Text);
+    if (text != m_viewers.end() && static_cast<const TextViewer*>(text->second.get())->HasUnsavedChanges())
+        return true;
+    const auto dat = m_viewers.find(FileType::Dat);
+    return dat != m_viewers.end() && static_cast<const DatViewer*>(dat->second.get())->HasPendingEdits();
+}
+
+bool ContentPanel::SaveEdits()
+{
+    if (auto* tv = GetTextViewer(); tv && tv->HasUnsavedChanges() && !tv->SaveChanges())
+        return false;
+    auto* dv = GetDatViewer();
+    return !dv || !dv->HasPendingEdits() || dv->SaveChanges();
+}
+
+bool ContentPanel::TextSaveRefused() const
+{
+    const auto text = m_viewers.find(FileType::Text);
+    if (text == m_viewers.end()) return false;
+    const auto& tv = static_cast<const TextViewer&>(*text->second);
+    return tv.HasUnsavedChanges() && !tv.GetSaveError().empty();
+}
+
+bool ContentPanel::WriteShown(std::vector<uint8_t> bytes, FileType savedIn, std::string* error)
+{
+    if (!m_manager || !m_currentNodePtr) {
+        *error = "no file is open";
+    } else if (m_manager->WriteFile(m_currentNodePtr, bytes, error)) {
+        m_fileData = std::move(bytes);
+        m_properties.uncompressedSize = static_cast<int64_t>(m_fileData.size());
+        // The other tabs of the file (Hex, the model of an .ao or .sm) read it again when drawn.
+        for (auto& [type, loaded] : m_viewerLoaded)
+            if (type != savedIn) loaded = false;
+        if (m_onWritten) m_onWritten(m_currentPath, m_properties.uncompressedSize);
+        return true;
+    }
+    if (m_onSaveFailed) m_onSaveFailed(*error);
+    if (m_log) m_log("Error", "GGPKExplorer: " + m_currentPath + " not saved: " + *error);
+    return false;
+}
+
+void ContentPanel::ReloadShown()
+{
+    if (m_currentPath.empty()) return;
+    if (const auto it = m_viewerLoaded.find(FileType::Text); it != m_viewerLoaded.end() && it->second)
+        m_deferredTopLine = GetTextViewer()->FirstVisibleLine();
+    m_fileData.clear();
+    m_dataLoaded = false;
+    m_loadError.clear();
+    m_loadErrorKey = nullptr;
+    m_viewerLoaded.clear();
+    // The edits of the version that is gone; each viewer is filled again when its tab is drawn.
+    if (auto* tv = GetTextViewer()) tv->Clear();
+    if (auto* dv = GetDatViewer()) dv->Clear();
+    m_properties.uncompressedSize = GGPKManager::GetFileSize(m_currentNodePtr);
+}
+
+void ContentPanel::ShowLinkNotFound(const std::string& path)
+{
+    if (auto* tv = GetTextViewer()) tv->ShowNotFound(path);
+}
+
+bool ContentPanel::HasTextTab() const
+{
+    switch (m_currentType) {
+    case FileType::Text:
+    case FileType::Shader:
+    case FileType::Aoc:
+        return true;
+    case FileType::Mesh:   // .sm is text; .smd and .ast are binary
+        return AsciiLowered(m_currentName).ends_with(".sm");
+    default:
+        return m_isLikelyText;
+    }
+}
 
 void ContentPanel::Render()
 {
-    // No file selected: show welcome screen (hotkeys + file formats, two columns).
+    // No file is shown: the hotkeys and the file formats.
     if (m_currentPath.empty()) {
         const float winW = ImGui::GetContentRegionAvail().x;
         const float winH = ImGui::GetContentRegionAvail().y;
@@ -438,7 +482,6 @@ void ContentPanel::Render()
             ImGui::TableSetupColumn("##formats", ImGuiTableColumnFlags_WidthFixed, kColW);
             ImGui::TableNextRow();
 
-            // --- Column 1: Keyboard Shortcuts ---
             ImGui::TableNextColumn();
             {
                 const char* title = I18n::Tr("welcome_shortcuts_title");
@@ -487,7 +530,6 @@ void ContentPanel::Render()
                 });
             }
 
-            // --- Column 2: File Formats ---
             ImGui::TableNextColumn();
             {
                 const char* title = I18n::Tr("welcome_formats_title");
@@ -500,7 +542,7 @@ void ContentPanel::Render()
 
                 // Rows hold keys (I18n::Key), looked up when drawn.
                 struct FmtRow {
-                    const char* icon;   // UTF-8 glyph from Font Awesome atlas
+                    const char* icon;   // a FontAwesome glyph
                     const char* ext;    // an extension list, or a key when extIsKey
                     bool        extIsKey;
                     ImVec4      color;  // alpha > 0 => use color; else default text
@@ -535,7 +577,7 @@ void ContentPanel::Render()
                 };
 
                 static const FmtRow kCore[] = {
-                    {"\xef\x84\xae", ".aoc",         false, ImVec4(0.95f, 0.55f, 0.75f, 1.0f), I18n::Key("format_aoc")},
+                    {"\xef\x84\xae", ".ao",          false, ImVec4(0.95f, 0.55f, 0.75f, 1.0f), I18n::Key("format_aoc")},
                     {"\xef\x86\xb2", ".sm",          false, ImVec4(0.75f, 0.65f, 0.95f, 1.0f), I18n::Key("format_sm")},
                     {"\xef\x83\xa8", ".psg",         false, ImVec4(0.70f, 0.85f, 0.55f, 1.0f), I18n::Key("format_psg")},
                     {"\xef\x86\xb2", ".smd",         false, ImVec4(0.55f, 0.80f, 0.95f, 1.0f), I18n::Key("format_smd")},
@@ -564,27 +606,10 @@ void ContentPanel::Render()
         return;
     }
 
-    // Determine tab visibility based on file type
-    bool showTextTab  = (m_currentType == FileType::Text ||
-                         m_currentType == FileType::Shader ||
-                         m_currentType == FileType::Aoc);
+    m_editorFocused = false;
 
-    // .sm files are Mesh type but also readable as text — show Text tab too
-    if (m_currentType == FileType::Mesh) {
-        std::string ext;
-        auto dot = m_currentName.rfind('.');
-        if (dot != std::string::npos) {
-            ext = m_currentName.substr(dot);
-            std::transform(ext.begin(), ext.end(), ext.begin(), ::tolower);
-        }
-        if (ext == ".sm") showTextTab = true;
-    }
-    bool showImageTab = (m_currentType == FileType::Image);
-    bool showDatTab   = (m_currentType == FileType::Dat);
-    bool showAudioTab = (m_currentType == FileType::Audio);
-
-    // Heuristic: check if Binary/Unknown file is actually text.
-    // Trigger lazy data load to run the heuristic before building tab bar.
+    // A file of no known type may be text: it is read here already, because the answer decides
+    // which tabs there are.
     if (!m_isLikelyText && !m_dataLoaded &&
         (m_currentType == FileType::Binary || m_currentType == FileType::Unknown) &&
         m_currentNodePtr)
@@ -597,94 +622,7 @@ void ContentPanel::Render()
     {
         m_isLikelyText = GGPKExp::IsLikelyText(m_fileData);
         if (m_isLikelyText)
-            m_defaultTab = DefaultTab::Text;  // override Hex default
-    }
-    if (m_isLikelyText)
-        showTextTab = true;
-
-    // (Terrain grid heuristic removed — .tdt files detected by extension)
-
-    bool showMeshTab      = (m_currentType == FileType::Mesh ||
-                             m_currentType == FileType::Aoc);
-    bool showTerrainTab   = (m_currentType == FileType::Terrain);
-    bool showTerrainMetaTab = (m_currentType == FileType::TerrainMeta);
-    bool showMatTableTab  = (m_currentType == FileType::MatTable);
-    bool showSkillTreeTab = (m_currentType == FileType::SkillTree);
-
-    // Build per-tab flags for auto-selection on first render
-    ImGuiTabItemFlags textTabFlags  = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags imageTabFlags = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags datTabFlags   = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags hexTabFlags   = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags audioTabFlags = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags meshTabFlags      = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags terrainTabFlags   = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags terrainMetaTabFlags = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags matTableTabFlags  = ImGuiTabItemFlags_None;
-    ImGuiTabItemFlags skillTreeTabFlags = ImGuiTabItemFlags_None;
-
-    if (!m_tabSelectionApplied) {
-        switch (m_defaultTab) {
-        case DefaultTab::Text:  textTabFlags  = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Image: imageTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Dat:   datTabFlags   = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Audio: audioTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Hex:   hexTabFlags   = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Mesh:        meshTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::Terrain:     terrainTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::TerrainMeta: terrainMetaTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::MatTable:    matTableTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        case DefaultTab::SkillTree:  skillTreeTabFlags = ImGuiTabItemFlags_SetSelected; break;
-        default: break;
-        }
-        m_tabSelectionApplied = true;
-    }
-
-    // Propagate "file not found" signal from GGPKExplorer back to TextViewer
-    if (!navNotFoundPath.empty()) {
-        if (auto* tv = GetTextViewer())
-            tv->ShowNotFound(navNotFoundPath);
-        navNotFoundPath.clear();
-    }
-
-    // Unsaved changes prompt
-    const char* savePromptTitle = I18n::TrId("unsaved_title");
-    if (m_showSavePrompt) {
-        ImGui::OpenPopup(savePromptTitle);
-        m_showSavePrompt = false;
-    }
-
-    if (ImGui::BeginPopupModal(savePromptTitle, nullptr,
-                                ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove)) {
-        ImGui::TextUnformatted(I18n::TrF("unsaved_body", { { "name", m_currentName } }).c_str());
-        ImGui::Spacing();
-        const char* saveLabel = I18n::TrId("unsaved_save");
-        const char* discardLabel = I18n::TrId("unsaved_discard");
-        const char* cancelLabel = I18n::TrId("common_cancel");
-        float promptBtnW = ButtonWidth(saveLabel, 9.0f);
-        if (ButtonWidth(discardLabel, 9.0f) > promptBtnW) promptBtnW = ButtonWidth(discardLabel, 9.0f);
-        if (ButtonWidth(cancelLabel, 9.0f) > promptBtnW) promptBtnW = ButtonWidth(cancelLabel, 9.0f);
-        if (ImGui::Button(saveLabel, ImVec2(promptBtnW, 0))) {
-            if (auto* tv = GetTextViewer()) {
-                if (tv->HasUnsavedChanges() && m_manager && m_currentNodePtr) {
-                    auto text = tv->GetText();
-                    auto data = EncodeFromUtf8(text, tv->GetOriginalEncoding(), tv->OriginalHadBom());
-                    m_manager->WriteFile(m_currentNodePtr, data);
-                }
-            }
-            ImGui::CloseCurrentPopup();
-            DoLoadFile(m_pendingPath, m_pendingName, m_pendingSize, m_pendingType, m_pendingNodePtr);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(discardLabel, ImVec2(promptBtnW, 0))) {
-            ImGui::CloseCurrentPopup();
-            DoLoadFile(m_pendingPath, m_pendingName, m_pendingSize, m_pendingType, m_pendingNodePtr);
-        }
-        ImGui::SameLine();
-        if (ImGui::Button(cancelLabel, ImVec2(promptBtnW, 0))) {
-            ImGui::CloseCurrentPopup();
-        }
-        ImGui::EndPopup();
+            m_defaultTab = DefaultTab::Text;
     }
 
     // The load error line: our own message (a key) or the reader's English detail.
@@ -694,417 +632,116 @@ void ContentPanel::Render()
                            I18n::TrF("error_detail", { { "detail", detail } }).c_str());
     };
 
+    // The tab a new file (or a jump) opens with, selected on this frame only.
+    const DefaultTab queued = m_tabSelectionApplied ? DefaultTab::None : m_defaultTab;
+
     if (!ImGui::BeginTabBar("##ContentTabs"))
         return;
+    m_tabSelectionApplied = true;
 
-    // ------------------------------------------------------------------
-    // Text tab — for Text/Shader types and heuristic-detected text files
-    // ------------------------------------------------------------------
-    if (showTextTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_text"), nullptr, textTabFlags)) {
-            if (!m_viewerLoaded[FileType::Text]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* tv = GetTextViewer()) {
-                        try {
-                            tv->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                            tv->SetOnSave([this, tv](const std::string& text) {
-                                if (m_manager && m_currentNodePtr) {
-                                    auto data = EncodeFromUtf8(text,
-                                                               tv->GetOriginalEncoding(),
-                                                               tv->OriginalHadBom());
-                                    m_manager->WriteFile(m_currentNodePtr, data);
-
-                                    // Keep in-memory copy fresh so other tabs
-                                    // (Hex, the model reload) see the new bytes
-                                    // without a round-trip through GGPK.
-                                    m_fileData = data;
-
-                                    // For .aoc: push the new bytes to the model
-                                    // view so it re-resolves on the next frame.
-                                    if (m_currentType == FileType::Aoc) {
-                                        if (auto* v = GetViewer(FileType::Mesh)) {
-                                            v->LoadData(std::vector<uint8_t>(data),
-                                                         m_currentPath);
-                                        }
-                                        m_viewerLoaded[FileType::Mesh] = true;
-                                    }
-                                }
-                            });
-                        } catch (...) {
-                            SetOwnLoadError(I18n::Key("content_text_load_failed"));
-                        }
-                    }
-                }
-                m_viewerLoaded[FileType::Text] = true;
-                // Apply deferred scroll now that data is loaded
-                if (m_deferredScrollLine >= 0) {
-                    if (auto* tv = GetTextViewer())
-                        tv->ScrollToLine(m_deferredScrollLine);
-                    m_deferredScrollLine = -1;
-                }
-            }
-            if (!m_loadError.empty()) {
-                showLoadError();
-            } else {
-                if (auto* tv = GetTextViewer()) {
-                    tv->Render();
-                    // Transfer hyperlink navigation from TextViewer to ContentPanel
-                    if (tv->HasPendingNavigation()) {
-                        pendingNavigatePath = tv->TakePendingNavigation();
-                        pendingNavigateRow = -1;
-                    }
-                }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Image tab
-    // ------------------------------------------------------------------
-    if (showImageTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_image"), nullptr, imageTabFlags)) {
-            if (!m_viewerLoaded[FileType::Image]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* v = GetViewer(FileType::Image))
-                        v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                m_viewerLoaded[FileType::Image] = true;
-            }
-            if (!m_loadError.empty()) {
-                showLoadError();
-            } else {
-                if (auto* v = GetViewer(FileType::Image))
-                    v->Render();
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // DAT tab
-    // ------------------------------------------------------------------
-    if (showDatTab) {
-        if (ImGui::BeginTabItem("DAT", nullptr, datTabFlags)) {
-            if (!SchemaReady()) {
-                // The table waits for its schema (game data the host may still be downloading).
+    // One tab: its viewer is filled on first use, then `draw`. ImGui selects a queued tab one frame
+    // late, so on that frame the tab of the file before may still be the visible one: it stays
+    // empty, and the new file is not read and decoded for it.
+    const auto tab = [&](const char* label, DefaultTab id, FileType type, auto&& draw) {
+        const bool selected = queued != DefaultTab::None && queued == id;
+        if (!ImGui::BeginTabItem(label, nullptr, selected ? ImGuiTabItemFlags_SetSelected : ImGuiTabItemFlags_None))
+            return;
+        if (selected || queued == DefaultTab::None) {
+            if (SchemaGate::NeedsSchema(type) && !SchemaReady()) {
+                // Game data the host may still be downloading; SetDatSchema reopens the tab.
                 SchemaNotReadyLine(m_schema ? m_schema->GetError() : std::string());
             } else {
-                if (!m_viewerLoaded[FileType::Dat]) {
-                    EnsureDataLoaded();
-                    if (m_loadError.empty()) {
-                        if (auto* dv = GetDatViewer()) {
-                            dv->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                            dv->SetOnSave([this](const std::vector<uint8_t>& data) {
-                                if (m_manager && m_currentNodePtr) {
-                                    m_manager->WriteFile(m_currentNodePtr, data);
-                                }
-                            });
-                        }
-                    }
-                    m_viewerLoaded[FileType::Dat] = true;
-                    // Apply deferred scroll now that data is loaded
-                    if (m_deferredScrollRow >= 0) {
-                        if (auto* dv = GetDatViewer())
-                            dv->ScrollToRow(m_deferredScrollRow);
-                        m_deferredScrollRow = -1;
-                    }
-                }
+                EnsureViewerLoaded(type);
+                IViewer* viewer = GetViewer(type);
                 if (!m_loadError.empty()) {
                     showLoadError();
-                } else {
-                    if (auto* dv = GetDatViewer()) {
-                        dv->Render();
-
-                        // Transfer foreign key navigation from DatViewer to ContentPanel
-                        if (dv->HasPendingNavigation()) {
-                            pendingNavigatePath = dv->TakePendingNavigation();
-                            pendingNavigateRow = dv->TakePendingNavRow();
-                        }
+                } else if (viewer) {
+                    draw(*viewer);
+                    if (viewer->HasPendingNavigation()) {
+                        pendingNavigatePath = viewer->TakePendingNavigation();
+                        pendingNavigateRow = viewer->TakePendingNavRow();
                     }
                 }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Schema tab (for .datc64 files — shows type definition)
-    // ------------------------------------------------------------------
-    if (showDatTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_schema"))) {
-            if (!SchemaReady()) {
-                SchemaNotReadyLine(m_schema ? m_schema->GetError() : std::string());
-            } else {
-                if (!m_viewerLoaded[FileType::Dat]) {
-                    EnsureDataLoaded();
-                    if (m_loadError.empty()) {
-                        if (auto* v = GetViewer(FileType::Dat))
-                            v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                    }
-                    m_viewerLoaded[FileType::Dat] = true;
-                }
-                if (!m_loadError.empty()) {
-                    showLoadError();
-                } else {
-                    if (auto* dv = GetDatViewer())
-                        dv->RenderSchemaTab();
-                }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Audio tab
-    // ------------------------------------------------------------------
-    if (showAudioTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_audio"), nullptr, audioTabFlags)) {
-            if (!m_viewerLoaded[FileType::Audio]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* v = GetViewer(FileType::Audio))
-                        v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                m_viewerLoaded[FileType::Audio] = true;
-            }
-            if (!m_loadError.empty()) {
-                showLoadError();
-            } else {
-                if (auto* v = GetViewer(FileType::Audio))
-                    v->Render();
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Model tab (meshes, skeletons, .aoc models) — MeshViewer via IViewer map
-    // ------------------------------------------------------------------
-    if (showMeshTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_model"), nullptr, meshTabFlags)) {
-            if (!m_viewerLoaded[FileType::Mesh]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* mv = dynamic_cast<MeshViewer*>(GetViewer(FileType::Mesh))) {
-                        mv->SetManager(m_manager);
-                        mv->LoadData(std::vector<uint8_t>(m_fileData), m_currentPath);
-                    }
-                }
-                m_viewerLoaded[FileType::Mesh] = true;
-            }
-            if (!m_loadError.empty())
-                showLoadError();
-            else {
-                if (auto* v = GetViewer(FileType::Mesh))
-                    v->Render();
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Terrain Data tab
-    // ------------------------------------------------------------------
-    if (showTerrainTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_terrain"), nullptr, terrainTabFlags)) {
-            if (!m_viewerLoaded[FileType::Terrain]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* v = GetViewer(FileType::Terrain))
-                        v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                m_viewerLoaded[FileType::Terrain] = true;
-            }
-            if (!m_loadError.empty())
-                showLoadError();
-            else {
-                if (auto* v = GetViewer(FileType::Terrain)) {
-                    v->Render();
-                    if (v->HasPendingNavigation()) {
-                        pendingNavigatePath = v->TakePendingNavigation();
-                        pendingNavigateRow = -1;
-                    }
-                }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Terrain Metadata tab
-    // ------------------------------------------------------------------
-    if (showTerrainMetaTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_metadata"), nullptr, terrainMetaTabFlags)) {
-            if (!m_viewerLoaded[FileType::TerrainMeta]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* v = GetViewer(FileType::TerrainMeta))
-                        v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                m_viewerLoaded[FileType::TerrainMeta] = true;
-            }
-            if (!m_loadError.empty())
-                showLoadError();
-            else {
-                if (auto* v = GetViewer(FileType::TerrainMeta)) {
-                    v->Render();
-                    if (v->HasPendingNavigation()) {
-                        pendingNavigatePath = v->TakePendingNavigation();
-                        pendingNavigateRow = -1;
-                    }
-                }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Material Table tab
-    // ------------------------------------------------------------------
-    if (showMatTableTab) {
-        if (ImGui::BeginTabItem(I18n::TrId("tab_materials"), nullptr, matTableTabFlags)) {
-            if (!m_viewerLoaded[FileType::MatTable]) {
-                EnsureDataLoaded();
-                if (m_loadError.empty()) {
-                    if (auto* v = GetViewer(FileType::MatTable))
-                        v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                m_viewerLoaded[FileType::MatTable] = true;
-            }
-            if (!m_loadError.empty())
-                showLoadError();
-            else {
-                if (auto* v = GetViewer(FileType::MatTable))
-                    v->Render();
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Skill Tree tab (Visual) + sibling Metadata tab for PSG files
-    // ------------------------------------------------------------------
-    if (showSkillTreeTab) {
-        // Both tabs read Stats and PassiveSkills through the schema: they wait for it (game data
-        // the host may still be downloading) and load once it is there (SetDatSchema reopens them).
-        if (ImGui::BeginTabItem(I18n::TrId("tab_skill_tree"), nullptr, skillTreeTabFlags)) {
-            if (!SchemaReady()) {
-                SchemaNotReadyLine(m_schema ? m_schema->GetError() : std::string());
-            } else {
-                if (!m_viewerLoaded[FileType::SkillTree]) {
-                    EnsureDataLoaded();
-                    if (m_loadError.empty()) {
-                        if (auto* v = GetViewer(FileType::SkillTree))
-                            v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                    }
-                    m_viewerLoaded[FileType::SkillTree] = true;
-                }
-                if (!m_loadError.empty())
-                    showLoadError();
-                else {
-                    if (auto* v = GetViewer(FileType::SkillTree)) {
-                        if (auto* psg = dynamic_cast<PsgViewer*>(v)) psg->RenderVisual();
-                        else v->Render();
-                    }
-                }
-            }
-            ImGui::EndTabItem();
-        }
-        if (ImGui::BeginTabItem(I18n::TrId("tab_metadata"))) {
-            if (!SchemaReady()) {
-                SchemaNotReadyLine(m_schema ? m_schema->GetError() : std::string());
-            } else {
-                // Shares the Skill Tree load flag — no separate EnsureDataLoaded.
-                if (!m_viewerLoaded[FileType::SkillTree]) {
-                    EnsureDataLoaded();
-                    if (m_loadError.empty()) {
-                        if (auto* v = GetViewer(FileType::SkillTree))
-                            v->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                    }
-                    m_viewerLoaded[FileType::SkillTree] = true;
-                }
-                if (!m_loadError.empty())
-                    showLoadError();
-                else {
-                    if (auto* v = GetViewer(FileType::SkillTree)) {
-                        if (auto* psg = dynamic_cast<PsgViewer*>(v)) psg->RenderMetadata();
-                    }
-                }
-            }
-            ImGui::EndTabItem();
-        }
-    }
-
-    // ------------------------------------------------------------------
-    // Hex tab — always present
-    // ------------------------------------------------------------------
-    if (ImGui::BeginTabItem(I18n::TrId("tab_hex"), nullptr, hexTabFlags)) {
-        EnsureDataLoaded();
-        if (!m_loadError.empty()) {
-            showLoadError();
-        } else {
-            if (auto* hexV = GetViewer(FileType::Binary)) {
-                if (!hexV->IsLoaded()) {
-                    hexV->LoadData(std::vector<uint8_t>(m_fileData), m_currentName);
-                }
-                hexV->Render();
             }
         }
         ImGui::EndTabItem();
-    }
+    };
+    const auto render = [](IViewer& viewer) { viewer.Render(); };
 
-    // ------------------------------------------------------------------
-    // Properties tab — always present
-    // ------------------------------------------------------------------
+    if (HasTextTab()) {
+        tab(I18n::TrId("tab_text"), DefaultTab::Text, FileType::Text, [this](IViewer& viewer) {
+            viewer.Render();
+            // The editor draws in a child window of its own.
+            m_editorFocused = ImGui::IsWindowFocused(ImGuiFocusedFlags_ChildWindows) && !ImGui::IsWindowFocused();
+        });
+    }
+    switch (m_currentType) {
+    case FileType::Image:
+        tab(I18n::TrId("tab_image"), DefaultTab::Image, FileType::Image, render);
+        break;
+    case FileType::Dat:
+        tab("DAT", DefaultTab::Dat, FileType::Dat, render);
+        tab(I18n::TrId("tab_schema"), DefaultTab::None, FileType::Dat,
+            [](IViewer& viewer) { static_cast<DatViewer&>(viewer).RenderSchemaTab(); });
+        break;
+    case FileType::Audio:
+        tab(I18n::TrId("tab_audio"), DefaultTab::Audio, FileType::Audio, render);
+        break;
+    case FileType::Mesh:   // meshes, skeletons and .ao models
+    case FileType::Aoc:
+        tab(I18n::TrId("tab_model"), DefaultTab::Mesh, FileType::Mesh, render);
+        break;
+    case FileType::Terrain:
+        tab(I18n::TrId("tab_terrain"), DefaultTab::Terrain, FileType::Terrain, render);
+        break;
+    case FileType::TerrainMeta:
+        tab(I18n::TrId("tab_metadata"), DefaultTab::TerrainMeta, FileType::TerrainMeta, render);
+        break;
+    case FileType::MatTable:
+        tab(I18n::TrId("tab_materials"), DefaultTab::MatTable, FileType::MatTable, render);
+        break;
+    case FileType::SkillTree:
+        tab(I18n::TrId("tab_skill_tree"), DefaultTab::SkillTree, FileType::SkillTree,
+            [](IViewer& viewer) { static_cast<PsgViewer&>(viewer).RenderVisual(); });
+        tab(I18n::TrId("tab_metadata"), DefaultTab::None, FileType::SkillTree,
+            [](IViewer& viewer) { static_cast<PsgViewer&>(viewer).RenderMetadata(); });
+        break;
+    default:
+        break;
+    }
+    tab(I18n::TrId("tab_hex"), DefaultTab::Hex, FileType::Binary, render);
+
     if (ImGui::BeginTabItem(I18n::TrId("tab_properties"))) {
         RenderPropertiesViewer(m_properties);
         ImGui::EndTabItem();
     }
 
     ImGui::EndTabBar();
-
-    // ---- Loading spinner overlay ----
-    if (m_isLoading) {
-        ImVec2 winPos = ImGui::GetWindowPos();
-        ImVec2 winSize = ImGui::GetWindowSize();
-        ImVec2 center(winPos.x + winSize.x * 0.5f, winPos.y + winSize.y * 0.5f);
-        float radius = 20.0f;
-        float t = (float)ImGui::GetTime();
-        auto* drawList = ImGui::GetWindowDrawList();
-        drawList->AddRectFilled(winPos, ImVec2(winPos.x + winSize.x, winPos.y + winSize.y),
-            IM_COL32(0, 0, 0, 120));
-        int segments = 12;
-        for (int i = 0; i < segments; ++i) {
-            float angle = t * 5.0f + (float)i * 3.14159265f * 2.0f / (float)segments;
-            float alpha = (float)(segments - i) / (float)segments;
-            ImVec2 p(center.x + cosf(angle) * radius, center.y + sinf(angle) * radius);
-            drawList->AddCircleFilled(p, 3.0f, IM_COL32(255, 255, 255, (int)(alpha * 255)));
-        }
-        const char* loadingText = I18n::Tr("status_loading");
-        ImVec2 textSize = ImGui::CalcTextSize(loadingText);
-        drawList->AddText(ImVec2(center.x - textSize.x * 0.5f, center.y + radius + 10.0f),
-            IM_COL32(255, 255, 255, 255), loadingText);
-    }
 }
 
+// A jump into the shown file: its tab comes to the front (nothing else selects it when the file
+// was open already) and scrolls, or waits until the file is read.
 void ContentPanel::ScrollToLine(int line) {
     m_deferredScrollLine = line;
-    // If text is already loaded, apply immediately
-    if (m_viewerLoaded[FileType::Text]) {
-        if (auto* tv = GetTextViewer())
-            tv->ScrollToLine(line);
+    if (HasTextTab()) {
+        m_defaultTab = DefaultTab::Text;
+        m_tabSelectionApplied = false;
+    }
+    if (const auto it = m_viewerLoaded.find(FileType::Text); it != m_viewerLoaded.end() && it->second) {
+        GetTextViewer()->ScrollToLine(line);
+        m_deferredScrollLine = -1;
     }
 }
 
 void ContentPanel::ScrollToRow(int row) {
     m_deferredScrollRow = row;
-    // If dat is already loaded, apply immediately
-    if (m_viewerLoaded[FileType::Dat]) {
-        if (auto* dv = GetDatViewer())
-            dv->ScrollToRow(row);
+    if (m_currentType == FileType::Dat) {
+        m_defaultTab = DefaultTab::Dat;
+        m_tabSelectionApplied = false;
+    }
+    if (const auto it = m_viewerLoaded.find(FileType::Dat); it != m_viewerLoaded.end() && it->second) {
+        GetDatViewer()->ScrollToRow(row);
+        m_deferredScrollRow = -1;
     }
 }
 

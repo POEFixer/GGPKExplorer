@@ -2,8 +2,8 @@
 #include "IViewer.h"
 #include "../core/parsers/MtpParser.h"
 #include <imgui.h>
-#include <set>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace GGPKExp {
@@ -15,17 +15,20 @@ public:
         m_filename = path;
         m_error.clear();
         m_loaded = true;
+        m_uniqueTiles = 0;
         if (!parseResult) {
             m_error = parseResult.error;
             m_mtpData = {};
             return;
         }
         m_mtpData = std::move(parseResult.value);
+        std::unordered_set<uint32_t> tiles;
+        for (const auto& e : m_mtpData.entries) tiles.insert(e.tileId);
+        m_uniqueTiles = tiles.size();
     }
 
-    void Clear() override { m_mtpData = {}; m_loaded = false; m_filename.clear(); pendingNavPath.clear(); m_error.clear(); }
+    void Clear() override { m_mtpData = {}; m_uniqueTiles = 0; m_loaded = false; m_filename.clear(); pendingNavPath.clear(); m_error.clear(); }
 
-    // Navigation support
     bool HasPendingNavigation() const override { return !pendingNavPath.empty(); }
     std::string TakePendingNavigation() override {
         std::string p = std::move(pendingNavPath);
@@ -40,7 +43,6 @@ public:
             return;
         }
 
-        // Header info section
         ImGui::SeparatorText("Header");
         if (ImGui::BeginTable("##MtpHeader", 2, ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg,
                               ImVec2(400, 0))) {
@@ -56,20 +58,13 @@ public:
             ImGui::TableNextColumn(); ImGui::TextUnformatted("Entry Count");
             ImGui::TableNextColumn(); ImGui::Text("%u", m_mtpData.entryCount);
 
-            // Count unique tile IDs
-            {
-                std::set<uint32_t> uniqueTiles;
-                for (const auto& e : m_mtpData.entries)
-                    uniqueTiles.insert(e.tileId);
-                ImGui::TableNextRow();
-                ImGui::TableNextColumn(); ImGui::TextUnformatted("Unique Tile IDs");
-                ImGui::TableNextColumn(); ImGui::Text("%u", static_cast<uint32_t>(uniqueTiles.size()));
-            }
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); ImGui::TextUnformatted("Unique Tile IDs");
+            ImGui::TableNextColumn(); ImGui::Text("%zu", m_uniqueTiles);
 
             ImGui::EndTable();
         }
 
-        // Referenced files (clickable links)
         ImGui::SeparatorText("Referenced Files");
         if (!m_mtpData.minimapPath.empty()) {
             ImGui::Text("Minimap:");
@@ -93,14 +88,14 @@ public:
             ImGui::TextDisabled("Terrain: (none found)");
         }
 
-        // Tile entries table
         if (!m_mtpData.entries.empty()) {
             ImGui::SeparatorText("Tile Entries");
             if (ImGui::BeginTable("##MtpEntries", 8,
                 ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
-                ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY | ImGuiTableFlags_Sortable,
+                ImGuiTableFlags_Resizable | ImGuiTableFlags_ScrollY,
                 ImVec2(0, ImGui::GetContentRegionAvail().y)))
             {
+                ImGui::TableSetupScrollFreeze(0, 1);
                 ImGui::TableSetupColumn("Tile ID",   ImGuiTableColumnFlags_WidthFixed, 60);
                 ImGui::TableSetupColumn("Variant",    ImGuiTableColumnFlags_WidthFixed, 55);
                 ImGui::TableSetupColumn("Width",      ImGuiTableColumnFlags_WidthFixed, 50);
@@ -110,7 +105,6 @@ public:
                 ImGui::TableSetupColumn("Atlas XEnd", ImGuiTableColumnFlags_WidthFixed, 70);
                 ImGui::TableSetupColumn("Atlas YEnd", ImGuiTableColumnFlags_WidthFixed, 70);
                 ImGui::TableHeadersRow();
-                ImGui::TableSetupScrollFreeze(0, 1);
 
                 ImGuiListClipper clipper;
                 clipper.Begin(static_cast<int>(m_mtpData.entries.size()));
@@ -133,11 +127,11 @@ public:
         }
     }
 
-    // Navigation: set by Render(), consumed by ContentPanel
     std::string pendingNavPath;
 
 private:
     Parsers::MtpData m_mtpData;
+    size_t m_uniqueTiles = 0;
     std::string m_filename;
 };
 

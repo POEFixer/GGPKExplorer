@@ -9,26 +9,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <utility>
 #include <vector>
 
 namespace GGPKExp { namespace Animation {
 
-// Single-track animation playback.
+// Plays one clip of a skeleton: AttachSkeleton, then per frame Tick and UpdatePose. The first
+// SelectAnimation of a skeleton unpacks its keyframes (KeyframeDecoder).
 //
-// Lifecycle:
-//   AttachSkeleton(&skel)         - stash pointer; copy anim names for UI and
-//                                   select the default clip ("idle", else the
-//                                   first) without playing it.
-//   SelectAnimation(idx)          - lazy Oodle decode + typed clip parse
-//                                   (50-150 ms first time, ~free after).
-//   Play()/Pause()/SeekSeconds(t) - UI controls.
-//   Tick(dt) + ApplyFrame(skel)   - per frame, from the viewer.
+// The loop policy is the clip's playbackType: 'l' loops, every other clip plays
+// once and pauses at its end; Play there starts it over. A clip of one pose
+// (duration 0) has no end: it is shown until it is paused.
 //
-// The loop policy is the clip's playbackType: 'l' loops, 'o' plays once and
-// pauses at the end, anything else clamps to [0, duration].
+// A delta clip is played over the clip it names as its base.
 //
-// Thread-safety: main thread only.
+// Drawing thread only. The skeleton must outlive the player or the next Reset.
 class AnimationPlayer {
 public:
     void AttachSkeleton(const Parsers::AstSkeleton* skel);
@@ -41,55 +35,63 @@ public:
 
     void Play();
     void Pause() { m_playing = false; }
-    void SeekSeconds(float t);                        // auto-pauses
+    void SeekSeconds(float t);                        // pauses
 
     void Tick(float dtSeconds);
-    void ApplyFrame(Parsers::ResolvedSkeleton& out);  // not const - updates caches
 
-    // Test-only: inject a synthetic clip into slot 0 for playback-policy tests.
+    // Brings `skel` (built from the attached skeleton, whose bind pose it holds at first) to
+    // the pose to show: the selected clip at the playhead while it plays or stands past 0,
+    // else the bind pose. Paused at 0 is the bind pose on purpose: a freshly opened mesh
+    // whose vertices are baked in a pose (corpses) must not be moved by its first clip.
+    // Returns true when it changed `skel`, false when the pose is already there.
+    bool UpdatePose(Parsers::ResolvedSkeleton& skel);
+
+    // For tests: `clip` becomes the only clip and is selected.
     void InjectClipForTesting(AnimationClip clip);
 
     bool        IsPlaying()   const { return m_playing; }
     float       CurrentTime() const { return m_time; }
     uint32_t    CurrentFrame() const;
-    float       Speed()       const { return m_speed; }
-    // Also stores s as the post-Reset default so model changes don't revert
-    // the user's chosen playback speed (bug 2026-04-15 fix #1).
+    float       Speed()       const { return m_speed; }   // 1 = the clip's own speed
+    // Also the speed Reset goes back to: the user's choice outlives a change of the model.
     void        SetSpeed(float s)   { m_speed = s; m_defaultSpeed = s; }
 
     const std::vector<std::string>&   AnimNames()   const { return m_animNames; }
     const std::vector<AnimationClip>& Clips()       const { return m_clips; }
+    // Clips are parsed when they are first selected: before that, Clips()[i] is empty.
+    bool IsParsed(std::size_t i)  const { return i < m_clipParsed.size() && m_clipParsed[i]; }
     const std::vector<std::string>&   GetWarnings() const { return m_warnings; }
 
-    // Append a one-off warning to the public warnings list (used by
-    // MeshViewer to surface viewer-side issues such as skinning truncation
-    // through the side panel's warnings badge).
-    void PushWarning(std::string warning) { m_warnings.push_back(std::move(warning)); }
-
-    void Reset();   // clears all state (for viewer::Clear())
+    void Reset();
 
 private:
     const Parsers::AstSkeleton* m_skeleton = nullptr;
     KeyframeDecoder             m_decoder;
     PoseInterpolator            m_interpolator;
-    std::vector<AnimationClip>  m_clips;              // lazy-parsed, indexed by animIndex
+    std::vector<AnimationClip>  m_clips;              // one per AstSkeleton::animations
     std::vector<bool>           m_clipParsed;
     std::vector<std::string>    m_animNames;
     std::vector<std::string>    m_warnings;
 
-    int   m_animIndex = -1;     // index into AstSkeleton::animations; -1 = none
+    int   m_animIndex = -1;     // the selected clip; -1 = none
+    int   m_baseIndex = -1;     // the clip a selected delta clip is played over; -1 = none
     float m_time      = 0.0f;   // playhead in seconds
     bool  m_playing   = false;
     float m_speed     = 1.0f;
-    // Speed applied after Reset(), overwritten by SetSpeed() so the user's
-    // combo selection survives model reload.
     float m_defaultSpeed = 1.0f;
+
+    // What UpdatePose left in the skeleton: this clip at this time, -1 = the bind pose.
+    int   m_posedClip = -1;
+    float m_posedTime = 0.0f;
 
     // Sampling scratch (reused across frames).
     std::vector<BonePose>                          m_pose;
     std::vector<PoseInterpolator::TrackIndexCache> m_kfCache;
+    std::vector<PoseInterpolator::TrackIndexCache> m_baseCache;
 
-    void RecomposeWorldTransforms(Parsers::ResolvedSkeleton& skel) const;
+    const AnimationClip* SelectedClip() const;
+    void EnsureParsed(std::size_t animIndex);
+    void ResetSampling() { m_kfCache.clear(); m_baseCache.clear(); }
 };
 
 }} // namespace GGPKExp::Animation

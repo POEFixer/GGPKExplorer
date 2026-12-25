@@ -2,14 +2,15 @@
 #include "GGPK.h"
 #include "GGPKBundleFactory.h"
 #include "Index.h"
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace GGPK {
 
-/// Combines GGPK (Content.ggpk) with Index (Bundles2/_.index.bin).
-/// Entry point for standalone client patching.
+/// Content.ggpk of a standalone client with the index inside it (Bundles2/_.index.bin).
 class BundledGGPK {
 public:
     /// Open a Content.ggpk file (UTF-8 path) and parse the internal bundle index.
@@ -29,19 +30,13 @@ public:
         if (!indexNode || indexNode->isDirectory)
             throw std::runtime_error("Cannot find file 'Bundles2/_.index.bin' in GGPK");
 
-        // Read the _.index.bin bundle data from the GGPK
-        auto indexData = m_ggpk->ReadFileContent(indexNode);
-
-        // Create factory for reading bundles from inside the GGPK
         auto factory = std::make_unique<GGPKBundleFactory>(m_ggpk.get(), bundles2);
 
-        // Create the Index from the bundle data
-        m_index = std::make_unique<Index>(std::move(indexData), parsePaths, std::move(factory),
+        m_storage = std::make_unique<IndexRecord>(*m_ggpk, *indexNode);
+        m_index = std::make_unique<Index>(*m_storage, parsePaths, std::move(factory),
                                           m_ggpk->IsReadOnly() ? OpenMode::ReadOnly : OpenMode::ReadWrite);
         if (m_ggpk->IsReadOnly())
             m_index->MarkReadOnly("Content.ggpk is open read-only: " + m_ggpk->GetReadOnlyReason());
-
-        m_indexNode = indexNode;
     }
 
     ~BundledGGPK() = default;
@@ -49,41 +44,66 @@ public:
     BundledGGPK(const BundledGGPK&) = delete;
     BundledGGPK& operator=(const BundledGGPK&) = delete;
 
-    /// Get the GGPK file handler
     GGPKFile* GetGGPK() { return m_ggpk.get(); }
 
-    /// Get the bundle index
     Index* GetIndex() { return m_index.get(); }
 
-    /// Save the index back into the GGPK.
-    /// Must be called after modifying files through the Index.
-    /// Root and its direct-child directory hashes stay unchanged. Smoother also
-    /// opts into PreserveStored for the index FILE digest, which keeps comparisons
-    /// with the existing baseline equal; a full payload rehash still sees the edit.
+    /// Index::Save with a choice of the index record's stored digest. The hashes of Root and of
+    /// its direct child directories stay as they are. Smoother passes PreserveStored, so that a
+    /// comparison with the stored baseline digest stays equal (POEFixer/Smoother/README.md); a
+    /// full rehash of the payload still sees the edit.
     void SaveIndex(RecordHashMode hashMode = RecordHashMode::Recompute) {
-        m_index->Save();   // throws before writing anything when read-only
-
-        auto* baseBundle = m_index->GetBaseBundle();
-        if (baseBundle && baseBundle->IsMemoryBased()) {
-            const auto& rawData = baseBundle->GetRawMemoryData();
-            if (!rawData.empty()) {
-                auto* root = m_ggpk->GetRoot();
-                auto* bundles2 = root->FindChild("Bundles2");
-                m_ggpk->ReplaceFileContent(m_indexNode,
-                                            rawData.data(),
-                                            static_cast<int32_t>(rawData.size()),
-                                            bundles2, hashMode);
-            }
-        }
-
-        // Preserve Root and its direct children (including Bundles2).
-        m_ggpk->RenewHashes(/*forceRenewRoot=*/false);
+        m_storage->hashMode = hashMode;
+        m_index->Save();
     }
 
 private:
+    /// Bundles2/_.index.bin as the Index's storage: a FILE record of Content.ggpk.
+    class IndexRecord : public IIndexStorage {
+    public:
+        IndexRecord(GGPKFile& ggpk, GGPKTreeNode& node) : m_ggpk(ggpk), m_node(node) {}
+
+        RecordHashMode hashMode = RecordHashMode::Recompute;
+
+        std::vector<uint8_t> Read() override {
+            auto bytes = m_ggpk.ReadBundleBytes(&m_node);
+            RememberHead(bytes);
+            return bytes;
+        }
+
+        bool IsCurrent() const override {
+            if (!m_ggpk.IsNodeCurrent(&m_node))
+                return false;
+            // Its place alone does not tell: older versions wrote a new index over the old one.
+            std::vector<uint8_t> head(m_head.size());
+            m_ggpk.ReadExact(m_node.dataOffset, head.data(), head.size());
+            return head == m_head;
+        }
+
+        void Replace(const std::vector<uint8_t>& bundleBytes) override {
+            m_ggpk.ReplaceFileContent(&m_node, bundleBytes.data(), static_cast<int32_t>(bundleBytes.size()),
+                                      m_node.parent, hashMode);
+            RememberHead(bundleBytes);
+            // Root and its direct children (Bundles2 among them) keep their hashes.
+            m_ggpk.RenewHashes(/*forceRenewRoot=*/false);
+        }
+
+    private:
+        /// The header and the chunk size table: about 3 KB that change with the index.
+        void RememberHead(const std::vector<uint8_t>& bundleBytes) {
+            BundleHeader header;
+            std::memcpy(&header, bundleBytes.data(), sizeof(header));
+            m_head.assign(bundleBytes.begin(), bundleBytes.begin() + 3 * sizeof(int32_t) + header.head_size);
+        }
+
+        GGPKFile& m_ggpk;
+        GGPKTreeNode& m_node;
+        std::vector<uint8_t> m_head;
+    };
+
     std::unique_ptr<GGPKFile> m_ggpk;
+    std::unique_ptr<IndexRecord> m_storage;
     std::unique_ptr<Index> m_index;
-    GGPKTreeNode* m_indexNode = nullptr;
 };
 
 } // namespace GGPK

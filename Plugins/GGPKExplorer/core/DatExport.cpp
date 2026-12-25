@@ -1,54 +1,58 @@
 #include "DatExport.h"
-#include <fstream>
-#include <functional>
-#include <sstream>
-#include <cctype>
+#include <charconv>
 #include <cstdio>
-#include <cstring>
+#include <fstream>
+#include <string_view>
+#include <unordered_map>
 
 namespace GGPKExp::DatExport {
 
-// (moved from DatViewer.h IsHashColumn -- internal)
-static bool IsHashColumn(const std::string& colName) {
-    std::string lower;
-    lower.reserve(colName.size());
-    for (unsigned char c : colName)
-        lower.push_back(static_cast<char>(std::tolower(c)));
-    return lower.find("hash") != std::string::npos;
+namespace {
+
+std::string HexText(uint32_t value, int digits) {
+    char b[16];
+    snprintf(b, sizeof(b), "0x%0*X", digits, value);
+    return b;
 }
 
-std::string CellToString(const CellValue& val, const ColumnDef* col) {
-    bool isHash = col && IsHashColumn(col->name);
+// The hex text of a hash column's integer; "" for a value that is no integer.
+std::string HashText(const CellValue& val) {
+    if (const auto* v = std::get_if<int16_t>(&val))  return HexText(static_cast<uint16_t>(*v), 4);
+    if (const auto* v = std::get_if<uint16_t>(&val)) return HexText(*v, 4);
+    if (const auto* v = std::get_if<int32_t>(&val))  return HexText(static_cast<uint32_t>(*v), 8);
+    if (const auto* v = std::get_if<uint32_t>(&val)) return HexText(*v, 8);
+    return {};
+}
+
+std::string FloatText(float value, bool exact) {
+    char buf[64];
+    if (!exact) {
+        snprintf(buf, sizeof(buf), "%.4f", value);
+        return buf;
+    }
+    const auto written = std::to_chars(buf, buf + sizeof(buf), value);
+    return std::string(buf, written.ptr);
+}
+
+std::string CellText(const CellValue& val, const ColumnDef* col, bool exactFloats) {
     if (std::holds_alternative<std::monostate>(val)) return "<null>";
-    if (std::holds_alternative<bool>(val)) return std::get<bool>(val) ? "true" : "false";
-    if (std::holds_alternative<int16_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%04X", static_cast<uint16_t>(std::get<int16_t>(val))); return b; }
-        return std::to_string(std::get<int16_t>(val));
+    if (const auto* v = std::get_if<bool>(&val)) return *v ? "true" : "false";
+    if (col && col->isHash) {
+        std::string hex = HashText(val);
+        if (!hex.empty()) return hex;
     }
-    if (std::holds_alternative<uint16_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%04X", std::get<uint16_t>(val)); return b; }
-        return std::to_string(std::get<uint16_t>(val));
-    }
-    if (std::holds_alternative<int32_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%08X", static_cast<uint32_t>(std::get<int32_t>(val))); return b; }
-        return std::to_string(std::get<int32_t>(val));
-    }
-    if (std::holds_alternative<uint32_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%08X", std::get<uint32_t>(val)); return b; }
-        return std::to_string(std::get<uint32_t>(val));
-    }
-    if (std::holds_alternative<float>(val)) {
-        char buf[32]; snprintf(buf, sizeof(buf), "%.4f", std::get<float>(val)); return buf;
-    }
-    if (std::holds_alternative<std::string>(val)) return std::get<std::string>(val);
-    if (std::holds_alternative<int64_t>(val)) return std::to_string(std::get<int64_t>(val));
-    if (std::holds_alternative<CellArray>(val)) {
-        const auto& arr = std::get<CellArray>(val);
-        if (arr.items.empty()) return "[]";
+    if (const auto* v = std::get_if<int16_t>(&val))  return std::to_string(*v);
+    if (const auto* v = std::get_if<uint16_t>(&val)) return std::to_string(*v);
+    if (const auto* v = std::get_if<int32_t>(&val))  return std::to_string(*v);
+    if (const auto* v = std::get_if<uint32_t>(&val)) return std::to_string(*v);
+    if (const auto* v = std::get_if<int64_t>(&val))  return std::to_string(*v);
+    if (const auto* v = std::get_if<float>(&val)) return FloatText(*v, exactFloats);
+    if (const auto* v = std::get_if<std::string>(&val)) return *v;
+    if (const auto* arr = std::get_if<CellArray>(&val)) {
         std::string out = "[";
-        for (size_t i = 0; i < arr.items.size(); ++i) {
+        for (size_t i = 0; i < arr->items.size(); ++i) {
             if (i > 0) out += ", ";
-            out += CellToString(arr.items[i], col);
+            out += CellText(arr->items[i], col, exactFloats);
         }
         out += "]";
         return out;
@@ -56,276 +60,235 @@ std::string CellToString(const CellValue& val, const ColumnDef* col) {
     return "";
 }
 
+void AppendQuoted(std::string& out, const std::string& text) {
+    out += '"';
+    for (char ch : text) {
+        if (ch == '"') out += '"';
+        out += ch;
+    }
+    out += '"';
+}
+
+// One CSV field, quoted when its text needs it.
+void AppendCsvField(std::string& out, const std::string& text) {
+    if (text.find_first_of(",\"\r\n") != std::string::npos)
+        AppendQuoted(out, text);
+    else
+        out += text;
+}
+
+// An array cell: [a, b, c]. A text item is quoted when reading the list back would cut it,
+// drop it (empty) or trim it.
+std::string CsvArrayText(const CellArray& arr, const ColumnDef& col) {
+    std::string out = "[";
+    for (size_t i = 0; i < arr.items.size(); ++i) {
+        if (i > 0) out += ", ";
+        const std::string item = CellToExactText(arr.items[i], &col);
+        const bool quote = std::holds_alternative<std::string>(arr.items[i]) &&
+            (item.empty() || item.front() == ' ' || item.back() == ' ' ||
+             item.find_first_of(",\"[]") != std::string::npos);
+        if (quote) AppendQuoted(out, item);
+        else out += item;
+    }
+    out += "]";
+    return out;
+}
+
+// The file WriteCsv writes. Record ends are "\r\n"; the text of a cell is kept byte for byte.
+std::string CsvText(const DatFile& dat, const SchemaTable& table,
+                    const std::vector<std::vector<CellValue>>& rows) {
+    const std::vector<uint32_t> offsets = ColumnOffsets(table.columns);
+    std::string out = "Row";
+    for (const auto& col : table.columns) {
+        const std::string label = ColumnLabel(col);
+        out += ',';
+        AppendCsvField(out, label);
+        if (col.isInterval && !col.isArray) {
+            out += ',';
+            AppendCsvField(out, label + "_range");
+        }
+    }
+    out += "\r\n";
+
+    for (size_t r = 0; r < rows.size(); ++r) {
+        out += std::to_string(r);
+        const auto& row = rows[r];
+        for (size_t c = 0; c < table.columns.size(); ++c) {
+            const auto& col = table.columns[c];
+            out += ',';
+            if (c < row.size()) {
+                const CellArray* arr = std::get_if<CellArray>(&row[c]);
+                AppendCsvField(out, arr ? CsvArrayText(*arr, col) : CellToExactText(row[c], &col));
+            }
+            if (col.isInterval && !col.isArray) {
+                out += ',';
+                AppendCsvField(out, CellToExactText(
+                    DecodeIntervalSecond(dat, static_cast<uint32_t>(r), offsets[c], col), &col));
+            }
+        }
+        out += "\r\n";
+    }
+    return out;
+}
+
+template <typename T>
+void AppendNumber(std::string& out, T value) {
+    char buf[24];
+    out.append(buf, std::to_chars(buf, buf + sizeof(buf), value).ptr);
+}
+
+// A cell as nlohmann prints it (CellValueToJson(...).dump()); integers without the detour.
+void AppendJsonScalar(std::string& out, const CellValue& val, bool isHash) {
+    if (!isHash) {
+        if (const auto* v = std::get_if<int32_t>(&val))  { AppendNumber(out, *v); return; }
+        if (const auto* v = std::get_if<uint32_t>(&val)) { AppendNumber(out, *v); return; }
+        if (const auto* v = std::get_if<int64_t>(&val))  { AppendNumber(out, *v); return; }
+    }
+    if (std::holds_alternative<std::monostate>(val)) { out += "null"; return; }
+    if (const auto* v = std::get_if<bool>(&val)) { out += *v ? "true" : "false"; return; }
+    // Invalid UTF-8 (a text cut by an editor) becomes U+FFFD instead of an exception.
+    out += CellValueToJson(val, isHash).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+// The file WriteJson writes: an array of one object per row as nlohmann's dump(2) prints it,
+// with CRLF line ends. The rows are printed directly; a DOM of them costs several times more.
+std::string JsonText(const DatFile& dat, const SchemaTable& table,
+                     const std::vector<std::vector<CellValue>>& rows) {
+    if (rows.empty()) return "[]";
+
+    // The keys of a row object in order. A key two columns share keeps its first place and
+    // gets the last one's value, as in an object.
+    struct Key { std::string text; size_t column; bool second; };
+    std::vector<Key> keys;
+    std::unordered_map<std::string, size_t> places;
+    auto addKey = [&](const std::string& name, size_t column, bool second) {
+        const auto [place, isNew] = places.try_emplace(name, keys.size());
+        if (isNew) keys.push_back({ nlohmann::json(name).dump(), column, second });
+        else { keys[place->second].column = column; keys[place->second].second = second; }
+    };
+    for (size_t c = 0; c < table.columns.size(); ++c) {
+        const std::string label = ColumnLabel(table.columns[c]);
+        addKey(label, c, false);
+        if (table.columns[c].isInterval && !table.columns[c].isArray) addKey(label + "_range", c, true);
+    }
+
+    const std::vector<uint32_t> offsets = ColumnOffsets(table.columns);
+    std::string out = "[";
+    for (size_t r = 0; r < rows.size(); ++r) {
+        out += r == 0 ? "\r\n  {\r\n    \"_rid\": " : ",\r\n  {\r\n    \"_rid\": ";
+        AppendNumber(out, r);
+        const auto& row = rows[r];
+        for (const Key& key : keys) {
+            const auto& col = table.columns[key.column];
+            out += ",\r\n    ";
+            out += key.text;
+            out += ": ";
+            if (key.second) {
+                AppendJsonScalar(out, DecodeIntervalSecond(dat, static_cast<uint32_t>(r), offsets[key.column], col),
+                                 col.isHash);
+            } else if (key.column >= row.size()) {
+                out += "null";
+            } else if (const CellArray* arr = std::get_if<CellArray>(&row[key.column])) {
+                out += "[";
+                for (size_t i = 0; i < arr->items.size(); ++i) {
+                    out += i == 0 ? "\r\n      " : ",\r\n      ";
+                    AppendJsonScalar(out, arr->items[i], col.isHash);
+                }
+                out += arr->items.empty() ? "]" : "\r\n    ]";
+            } else {
+                AppendJsonScalar(out, row[key.column], col.isHash);
+            }
+        }
+        out += "\r\n  }";
+    }
+    out += "\r\n]";
+    return out;
+}
+
+bool WriteText(const std::filesystem::path& out, const std::string& text) {
+    std::ofstream f{out, std::ios::binary};
+    if (!f.is_open()) return false;
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    f.close();
+    if (!f.fail()) return true;
+    std::error_code ec;
+    std::filesystem::remove(out, ec);
+    return false;
+}
+
+using TextOf = std::string (*)(const DatFile&, const SchemaTable&, const std::vector<std::vector<CellValue>>&);
+
+bool ConvertBytes(const std::vector<uint8_t>& bytes, const std::string& tableName, const DatSchema& schema,
+                  TextOf textOf, std::vector<uint8_t>& out, std::string* err) {
+    DatFile dat = Parse(bytes);
+    if (!dat.valid) { if (err) *err = dat.error.empty() ? "parse failed" : dat.error; return false; }
+    const SchemaTable* table = schema.FindTable(tableName);
+    if (!table) { if (err) *err = "no schema for " + tableName; return false; }
+    const std::string text = textOf(dat, *table, DecodeRows(dat, *table));
+    out.assign(text.begin(), text.end());
+    return true;
+}
+
+} // namespace
+
+std::string CellToString(const CellValue& val, const ColumnDef* col) {
+    return CellText(val, col, false);
+}
+
+std::string CellToExactText(const CellValue& val, const ColumnDef* col) {
+    return CellText(val, col, true);
+}
+
 nlohmann::json CellValueToJson(const CellValue& val, bool isHash) {
     if (std::holds_alternative<std::monostate>(val)) return nullptr;
-    if (std::holds_alternative<bool>(val)) return std::get<bool>(val);
-    if (std::holds_alternative<int16_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%04X", static_cast<uint16_t>(std::get<int16_t>(val))); return std::string(b); }
-        return std::get<int16_t>(val);
+    if (const auto* v = std::get_if<bool>(&val)) return *v;
+    if (isHash) {
+        std::string hex = HashText(val);
+        if (!hex.empty()) return hex;
     }
-    if (std::holds_alternative<uint16_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%04X", std::get<uint16_t>(val)); return std::string(b); }
-        return std::get<uint16_t>(val);
-    }
-    if (std::holds_alternative<int32_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%08X", static_cast<uint32_t>(std::get<int32_t>(val))); return std::string(b); }
-        return std::get<int32_t>(val);
-    }
-    if (std::holds_alternative<uint32_t>(val)) {
-        if (isHash) { char b[16]; snprintf(b, sizeof(b), "0x%08X", std::get<uint32_t>(val)); return std::string(b); }
-        return std::get<uint32_t>(val);
-    }
-    if (std::holds_alternative<float>(val)) return std::get<float>(val);
-    if (std::holds_alternative<std::string>(val)) {
-        const auto& s = std::get<std::string>(val);
-        return (s == "null") ? nlohmann::json(nullptr) : nlohmann::json(s);
-    }
-    if (std::holds_alternative<int64_t>(val)) return std::get<int64_t>(val);
+    if (const auto* v = std::get_if<int16_t>(&val))  return *v;
+    if (const auto* v = std::get_if<uint16_t>(&val)) return *v;
+    if (const auto* v = std::get_if<int32_t>(&val))  return *v;
+    if (const auto* v = std::get_if<uint32_t>(&val)) return *v;
+    if (const auto* v = std::get_if<int64_t>(&val))  return *v;
+    if (const auto* v = std::get_if<float>(&val)) return *v;
+    if (const auto* v = std::get_if<std::string>(&val))
+        return (*v == "null") ? nlohmann::json(nullptr) : nlohmann::json(*v);
     return nullptr;
 }
 
-// (moved from DatViewer.cpp -- internal CSV array formatter)
-static std::string FormatArrayForCSV(const CellArray& arr, const ColumnDef* col,
-                                     const std::function<std::string(const CellValue&, const ColumnDef*)>& cellToString) {
-    std::string result = "[";
-    for (size_t i = 0; i < arr.items.size(); ++i) {
-        if (i > 0) result += ", ";
-        const auto& item = arr.items[i];
-        std::string itemStr = cellToString(item, col);
-        const bool isStringItem = std::holds_alternative<std::string>(item);
-        const bool needsInnerQuote = isStringItem &&
-            (itemStr.find(',') != std::string::npos
-             || itemStr.find('"') != std::string::npos
-             || itemStr.find('[') != std::string::npos
-             || itemStr.find(']') != std::string::npos);
-        if (needsInnerQuote) {
-            result += '"';
-            for (char ch : itemStr) { if (ch == '"') result += '"'; result += ch; }
-            result += '"';
-        } else {
-            result += itemStr;
-        }
-    }
-    result += "]";
-    return result;
-}
-
-// (moved from DatViewer.cpp -- internal interval second-half raw reader)
-static CellValue ReadIntervalSecondFromRaw(const DatFile& dat, const std::vector<ColumnDef>& cols,
-                                           size_t rowIdx, size_t colIdx) {
-    const auto& col = cols[colIdx];
-    if (!col.isInterval || col.isArray) return std::monostate{};
-    uint32_t colOff = 0;
-    for (size_t k = 0; k < colIdx; ++k)
-        colOff += static_cast<uint32_t>(GetColumnByteSize(cols[k]));
-    const int baseSize = GetTypeSize(col.type);
-    const size_t rowStart = dat.fixedOffset + rowIdx * dat.rowLength;
-    const size_t secondAbsOff = rowStart + colOff + static_cast<size_t>(baseSize);
-    if (secondAbsOff + static_cast<size_t>(baseSize) > dat.rawData.size())
-        return std::monostate{};
-    const uint8_t* p = dat.rawData.data() + secondAbsOff;
-    switch (col.type) {
-    case ColumnType::U8: return static_cast<uint32_t>(*p);
-    case ColumnType::Bool: return static_cast<bool>(*p != 0);
-    case ColumnType::I16:  { int16_t v; std::memcpy(&v, p, 2); return v; }
-    case ColumnType::U16:  { uint16_t v; std::memcpy(&v, p, 2); return v; }
-    case ColumnType::I32:
-    case ColumnType::EnumRow: { int32_t v; std::memcpy(&v, p, 4); return v; }
-    case ColumnType::U32:  { uint32_t v; std::memcpy(&v, p, 4); return v; }
-    case ColumnType::F32:  { float v; std::memcpy(&v, p, 4); return v; }
-    default: return std::monostate{};
-    }
-}
-
 std::vector<std::vector<CellValue>> DecodeRows(const DatFile& dat, const SchemaTable& table) {
+    const std::vector<uint32_t> offsets = ColumnOffsets(table.columns);
     std::vector<std::vector<CellValue>> rows;
     rows.reserve(dat.rowCount);
     for (uint32_t r = 0; r < dat.rowCount; ++r) {
         std::vector<CellValue> row;
         row.reserve(table.columns.size());
-        uint32_t columnOffset = 0;
-        for (const auto& col : table.columns) {
-            row.push_back(DecodeCell(dat, r, columnOffset, col));
-            columnOffset += static_cast<uint32_t>(GetColumnByteSize(col));
-        }
+        for (size_t c = 0; c < table.columns.size(); ++c)
+            row.push_back(DecodeCell(dat, r, offsets[c], table.columns[c]));
         rows.push_back(std::move(row));
     }
     return rows;
 }
 
-// The CSV text of the rows, written to `f` (a file opened in text mode, or a string stream).
-static void WriteCsvTo(std::ostream& f, const DatFile& dat,
-                       const SchemaTable& table, const std::vector<std::vector<CellValue>>& rows) {
-    auto cellToStringLambda = [](const CellValue& v, const ColumnDef* c) -> std::string {
-        return CellToString(v, c);
-    };
-    auto writeField = [&f](const std::string& s) {
-        if (s.find(',') != std::string::npos || s.find('"') != std::string::npos
-            || s.find('\n') != std::string::npos || s.find('\r') != std::string::npos) {
-            f << '"';
-            for (char ch : s) { if (ch == '"') f << '"'; f << ch; }
-            f << '"';
-        } else {
-            f << s;
-        }
-    };
-
-    f << "Row";
-    for (const auto& col : table.columns) {
-        const std::string n = col.name.empty() ? ("Col" + std::to_string(col.index)) : col.name;
-        f << ","; writeField(n);
-        if (col.isInterval && !col.isArray) { f << ","; writeField(n + "_range"); }
-    }
-    f << '\n';
-
-    for (size_t r = 0; r < rows.size(); ++r) {
-        f << r;
-        const auto& row = rows[r];
-        for (size_t c = 0; c < table.columns.size(); ++c) {
-            const auto& col = table.columns[c];
-            f << ",";
-            std::string cell;
-            if (c < row.size() && std::holds_alternative<CellArray>(row[c])) {
-                cell = FormatArrayForCSV(std::get<CellArray>(row[c]), &col, cellToStringLambda);
-            } else {
-                cell = (c < row.size()) ? CellToString(row[c], &col) : "";
-            }
-            writeField(cell);
-            if (col.isInterval && !col.isArray) {
-                CellValue second = ReadIntervalSecondFromRaw(dat, table.columns, r, c);
-                std::string secStr = CellToString(second, &col);
-                f << ","; writeField(secStr);
-            }
-        }
-        f << '\n';
-    }
-}
-
 bool WriteCsv(const std::filesystem::path& out, const DatFile& dat,
               const SchemaTable& table, const std::vector<std::vector<CellValue>>& rows) {
-    std::ofstream f{out};
-    if (!f.is_open()) return false;
-    WriteCsvTo(f, dat, table, rows);
-    return true;
-}
-
-// The JSON text of the rows (what WriteJson writes).
-static std::string JsonText(const DatFile& dat, const SchemaTable& table,
-                            const std::vector<std::vector<CellValue>>& rows) {
-    nlohmann::ordered_json arr = nlohmann::ordered_json::array();
-    for (size_t r = 0; r < rows.size(); ++r) {
-        nlohmann::ordered_json obj;
-        obj["_rid"] = r;
-        const auto& row = rows[r];
-        for (size_t c = 0; c < table.columns.size(); ++c) {
-            const auto& colDef = table.columns[c];
-            std::string colName = colDef.name.empty() ? ("Col" + std::to_string(c)) : colDef.name;
-            bool isHash = IsHashColumn(colName);
-            if (c >= row.size()) { obj[colName] = nullptr; continue; }
-            const auto& val = row[c];
-            if (colDef.isInterval && !colDef.isArray) {
-                obj[colName] = CellValueToJson(val, isHash);
-                uint32_t colOff = 0;
-                for (size_t k = 0; k < c; ++k)
-                    colOff += static_cast<uint32_t>(GetColumnByteSize(table.columns[k]));
-                int baseSize = GetTypeSize(colDef.type);
-                size_t rowStart = dat.fixedOffset + r * dat.rowLength;
-                size_t secondAbsOff = rowStart + colOff + static_cast<size_t>(baseSize);
-                CellValue second = std::monostate{};
-                if (secondAbsOff + static_cast<size_t>(baseSize) <= dat.rawData.size()) {
-                    const uint8_t* p = dat.rawData.data() + secondAbsOff;
-                    switch (colDef.type) {
-                    case ColumnType::U8: { second = static_cast<uint32_t>(*p); break; }
-                    case ColumnType::I16: { int16_t v; std::memcpy(&v, p, 2); second = v; break; }
-                    case ColumnType::U16: { uint16_t v; std::memcpy(&v, p, 2); second = v; break; }
-                    case ColumnType::I32: case ColumnType::EnumRow: { int32_t v; std::memcpy(&v, p, 4); second = v; break; }
-                    case ColumnType::U32: { uint32_t v; std::memcpy(&v, p, 4); second = v; break; }
-                    case ColumnType::F32: { float v; std::memcpy(&v, p, 4); second = v; break; }
-                    default: break;
-                    }
-                }
-                obj[colName + "_range"] = CellValueToJson(second, isHash);
-                continue;
-            }
-            if (std::holds_alternative<CellArray>(val)) {
-                nlohmann::ordered_json jArr = nlohmann::ordered_json::array();
-                for (const auto& item : std::get<CellArray>(val).items)
-                    jArr.push_back(CellValueToJson(item, isHash));
-                obj[colName] = jArr;
-            } else {
-                obj[colName] = CellValueToJson(val, isHash);
-            }
-        }
-        arr.push_back(std::move(obj));
-    }
-    return arr.dump(2);
+    return WriteText(out, CsvText(dat, table, rows));
 }
 
 bool WriteJson(const std::filesystem::path& out, const DatFile& dat,
                const SchemaTable& table, const std::vector<std::vector<CellValue>>& rows) {
-    const std::string text = JsonText(dat, table, rows);
-    std::ofstream f{out};
-    if (!f.is_open()) return false;
-    f << text;
-    return true;
-}
-
-// The bytes a text-mode std::ofstream writes for `text` on Windows: every '\n' as "\r\n".
-// The in-memory forms below give exactly the files WriteCsv / WriteJson write.
-static std::vector<uint8_t> TextModeBytes(const std::string& text) {
-    std::vector<uint8_t> bytes;
-    bytes.reserve(text.size() + text.size() / 16 + 16);
-    for (char c : text) {
-        if (c == '\n') bytes.push_back(static_cast<uint8_t>('\r'));
-        bytes.push_back(static_cast<uint8_t>(c));
-    }
-    return bytes;
-}
-
-bool ConvertBytesToCsv(const std::vector<uint8_t>& bytes, const std::string& tableName,
-                       const DatSchema& schema, const std::filesystem::path& out, std::string* err) {
-    DatFile dat = Parse(bytes);
-    if (!dat.valid) { if (err) *err = dat.error.empty() ? "parse failed" : dat.error; return false; }
-    const SchemaTable* table = schema.FindTable(tableName);
-    if (!table) { if (err) *err = "no schema for " + tableName; return false; }
-    auto rows = DecodeRows(dat, *table);
-    if (!WriteCsv(out, dat, *table, rows)) { if (err) *err = "write failed"; return false; }
-    return true;
-}
-
-bool ConvertBytesToJson(const std::vector<uint8_t>& bytes, const std::string& tableName,
-                        const DatSchema& schema, const std::filesystem::path& out, std::string* err) {
-    DatFile dat = Parse(bytes);
-    if (!dat.valid) { if (err) *err = dat.error.empty() ? "parse failed" : dat.error; return false; }
-    const SchemaTable* table = schema.FindTable(tableName);
-    if (!table) { if (err) *err = "no schema for " + tableName; return false; }
-    auto rows = DecodeRows(dat, *table);
-    if (!WriteJson(out, dat, *table, rows)) { if (err) *err = "write failed"; return false; }
-    return true;
+    return WriteText(out, JsonText(dat, table, rows));
 }
 
 bool ConvertBytesToCsvBytes(const std::vector<uint8_t>& bytes, const std::string& tableName,
                             const DatSchema& schema, std::vector<uint8_t>& out, std::string* err) {
-    DatFile dat = Parse(bytes);
-    if (!dat.valid) { if (err) *err = dat.error.empty() ? "parse failed" : dat.error; return false; }
-    const SchemaTable* table = schema.FindTable(tableName);
-    if (!table) { if (err) *err = "no schema for " + tableName; return false; }
-    auto rows = DecodeRows(dat, *table);
-    std::ostringstream text;
-    WriteCsvTo(text, dat, *table, rows);
-    out = TextModeBytes(text.str());
-    return true;
+    return ConvertBytes(bytes, tableName, schema, CsvText, out, err);
 }
 
 bool ConvertBytesToJsonBytes(const std::vector<uint8_t>& bytes, const std::string& tableName,
                              const DatSchema& schema, std::vector<uint8_t>& out, std::string* err) {
-    DatFile dat = Parse(bytes);
-    if (!dat.valid) { if (err) *err = dat.error.empty() ? "parse failed" : dat.error; return false; }
-    const SchemaTable* table = schema.FindTable(tableName);
-    if (!table) { if (err) *err = "no schema for " + tableName; return false; }
-    auto rows = DecodeRows(dat, *table);
-    out = TextModeBytes(JsonText(dat, *table, rows));
-    return true;
+    return ConvertBytes(bytes, tableName, schema, JsonText, out, err);
 }
 
 } // namespace GGPKExp::DatExport

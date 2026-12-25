@@ -4,7 +4,7 @@
 
 namespace GGPKExp { namespace Parsers {
 
-// Convert a null-terminated UTF-16LE substring to UTF-8
+// Up to maxLen units or the first null. Surrogate pairs are not joined.
 static std::string Utf16ToUtf8(const char16_t* str, size_t maxLen) {
     std::string result;
     for (size_t i = 0; i < maxLen && str[i] != 0; ++i) {
@@ -30,7 +30,6 @@ Result<MtpData> ParseMtp(const uint8_t* data, size_t size) {
     BinaryReader reader(data, size);
     MtpData result;
 
-    // Header: 4x uint32 (16 bytes)
     result.version = reader.Read<uint32_t>();
     result.headerField1 = reader.Read<uint32_t>();
     result.headerField2 = reader.Read<uint32_t>();
@@ -41,7 +40,7 @@ Result<MtpData> ParseMtp(const uint8_t* data, size_t size) {
     if (result.entryCount > 100000)
         return Result<MtpData>::Fail("Entry count too large: " + std::to_string(result.entryCount));
 
-    // Each entry is 20 bytes: u32 + 8x u16
+    // u32 + 8 x u16
     constexpr size_t entrySize = 20;
     const size_t entriesBytes = static_cast<size_t>(result.entryCount) * entrySize;
     if (reader.Remaining() < entriesBytes)
@@ -65,9 +64,10 @@ Result<MtpData> ParseMtp(const uint8_t* data, size_t size) {
     if (!reader.IsValid())
         return Result<MtpData>::Fail("Failed reading entries");
 
-    // String section: u32 total wchar count, then UTF-16LE data
+    // String section: a u32 count of UTF-16 units, then two null-terminated UTF-16LE strings.
+    // An entry table without a readable one is still a good result.
     if (reader.Remaining() < 4)
-        return Result<MtpData>::Ok(std::move(result)); // no string section
+        return Result<MtpData>::Ok(std::move(result));
 
     uint32_t totalWcharCount = reader.Read<uint32_t>();
     if (totalWcharCount == 0 || reader.Remaining() < static_cast<size_t>(totalWcharCount) * 2)
@@ -77,11 +77,9 @@ Result<MtpData> ParseMtp(const uint8_t* data, size_t size) {
     if (!reader.IsValid())
         return Result<MtpData>::Ok(std::move(result));
 
-    // Split on null terminator to extract two strings
     size_t nullPos = wcharData.find(u'\0');
     if (nullPos != std::u16string::npos) {
         result.minimapPath = Utf16ToUtf8(wcharData.c_str(), nullPos);
-        // Second string starts after the null terminator
         size_t secondStart = nullPos + 1;
         if (secondStart < wcharData.size()) {
             size_t secondNull = wcharData.find(u'\0', secondStart);

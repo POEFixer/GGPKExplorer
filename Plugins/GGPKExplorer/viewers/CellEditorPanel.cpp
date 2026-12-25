@@ -1,72 +1,84 @@
 #include "CellEditorPanel.h"
+#include "CellText.h"
 #include "DatViewer.h"
+#include "InputTextString.h"
 #include "editors/IconHelpers.h"
 #include <imgui.h>
+#include <cfloat>
 #include <string>
 
 namespace GGPKExp {
 
-// -----------------------------------------------------------------------------
-// Open / Close
-// -----------------------------------------------------------------------------
-
 void CellEditorPanel::Open(int row, int col, Mode mode, const CellValue& initial, const ColumnDef& colDef)
 {
+    // The table stays clickable beside the Browse window: its choice is for the cell it was
+    // opened for, never for this one.
+    m_fileRefPicker.Close();
+
     m_row = row;
     m_col = col;
     m_mode = mode;
-    m_buffer = initial;
     m_colDef = &colDef;
-    m_dirty = false;
+    LoadBuffer(initial);
     m_switchConfirmOpen = false;
     m_pendingSwitchRow = -1;
     m_pendingSwitchCol = -1;
 }
 
+// Runs on every file change too, before the archive can close: the target load and the file list
+// read the archive on workers, and both are stopped and waited for here.
 void CellEditorPanel::Close()
 {
-    // Phase 5 / T15 — wait on any in-flight target-table load before dropping
-    // state; prevents the async worker from writing into a half-destroyed
-    // object if Close() races with a pending load.
-    if (m_targetLoadFuture.valid()) {
-        m_targetLoadFuture.wait();
-        // Drain the result so the future is in a non-valid state afterwards.
-        (void)m_targetLoadFuture.get();
-    }
+    DropTarget();
 
     m_mode = Mode::Closed;
     m_row = -1;
     m_col = -1;
     m_colDef = nullptr;
-    m_buffer = std::monostate{};
-    m_dirty = false;
+    LoadBuffer(std::monostate{});
     m_switchConfirmOpen = false;
     m_pendingSwitchRow = -1;
     m_pendingSwitchCol = -1;
 
-    m_targetRows.clear();
-    m_targetTable = nullptr;
-    m_targetLoading = false;
-    m_targetLastTable.clear();
-    m_targetSearchQuery.clear();
-
-    // Phase 5 / T16 — FileRef cleanup. The picker modal has no explicit close
-    // API; if it was open it dismisses naturally when the user hits Cancel or
-    // clicks outside — but since Close() destroys the editor, we just drop
-    // our transient state. If the picker is mid-render we let ImGui's popup
-    // stack handle it; next frame Render() won't recurse into us.
-    m_fileRefBuf[0] = '\0';
-    m_fileRefCompletions.clear();
-    m_fileRefExists = false;
-    m_fileRefLastBoundRow = -1;
-    m_fileRefLastBoundCol = -1;
-    m_fileRefNeedsRescan = false;
+    m_fileRefPicker.Close();
+    m_fileRefCompletions.Clear();
+    m_fileRefFiles.Clear();
 }
 
-// -----------------------------------------------------------------------------
-// Apply / Cancel — Apply pushes the buffered edit back through the owner;
-// Cancel re-reads the current on-data value and clears the dirty flag.
-// -----------------------------------------------------------------------------
+void CellEditorPanel::LoadBuffer(const CellValue& value)
+{
+    m_buffer = value;
+    m_dirty = false;
+    m_valueText = CellText::EditText(value, m_owner && m_colDef && m_owner->ShowsHex(*m_colDef));
+    m_valueTextValid = true;
+    m_refusedElements.clear();
+    m_fileRefBound = false;
+}
+
+void CellEditorPanel::OnCellChanged(int row, int col, const CellValue& value)
+{
+    if (IsShowing(row, col) && !m_dirty) LoadBuffer(value);
+}
+
+// The number field: what is typed stays in it, also when it is no value of the column.
+bool CellEditorPanel::RenderValueText(const char* label)
+{
+    if (!m_valueTextValid) ImGui::PushStyleColor(ImGuiCol_FrameBg, ImVec4(0.5f, 0.1f, 0.1f, 0.6f));
+    const bool wasValid = m_valueTextValid;
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    const bool typed = InputTextString(label, m_valueText);
+    if (!wasValid) ImGui::PopStyleColor();
+
+    if (typed) {
+        CellValue value;
+        m_valueTextValid = CellText::Parse(m_colDef->type, m_valueText, value);
+        if (m_valueTextValid) m_buffer = value;
+        m_dirty = true;
+    }
+    if (!m_valueTextValid)
+        ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.5f, 1.0f), "Type %s", CellText::Expected(m_colDef->type).c_str());
+    return typed && m_valueTextValid;
+}
 
 void CellEditorPanel::Apply()
 {
@@ -78,15 +90,16 @@ void CellEditorPanel::Apply()
 void CellEditorPanel::Cancel()
 {
     if (!m_owner) { m_dirty = false; return; }
-    m_buffer = m_owner->GetCellValue(m_row, m_col);
-    m_dirty = false;
+    LoadBuffer(m_owner->GetCellValue(m_row, m_col));
 }
 
-// -----------------------------------------------------------------------------
-// PromptDirtyConfirm — returns true when selection may proceed immediately
-// (buffer is clean). Returns false when a confirm modal must be shown next
-// frame — caller should defer RebindEditorTo until user picks Apply/Discard.
-// -----------------------------------------------------------------------------
+bool CellEditorPanel::CommitPendingEdit()
+{
+    if (!m_dirty) return true;
+    if (!m_valueTextValid) return false;
+    Apply();
+    return true;
+}
 
 bool CellEditorPanel::PromptDirtyConfirm(int newRow, int newCol)
 {
@@ -97,54 +110,19 @@ bool CellEditorPanel::PromptDirtyConfirm(int newRow, int newCol)
     return false;
 }
 
-// -----------------------------------------------------------------------------
-// Per-mode renderers.
-//   - RenderPrimitive  — editors/PrimitiveEditor.cpp  (T13)
-//   - RenderArray      — editors/ArrayEditor.cpp      (T14)
-//   - RenderForeignRow — editors/ForeignRowEditor.cpp (T15)
-//   - RenderFileRef    — editors/FileRefEditor.cpp    (T16)
-// -----------------------------------------------------------------------------
-
-// -----------------------------------------------------------------------------
-// Render — draws the right-side pane plus the dirty-switch confirm modal.
-// The modal is opened OUTSIDE the BeginChild region because ImGui popups live
-// at window scope and cannot be opened inside a child.
-// -----------------------------------------------------------------------------
-
 void CellEditorPanel::Render(float availWidth)
 {
     if (m_mode == Mode::Closed) return;
 
-    // ---- 1. Child region for panel content ----
     ImGui::BeginChild("##CellEditor", ImVec2(availWidth, 0), true);
 
-    // Header: "Row <r> | Col: <name> (<typeStr>)" + close button on the right.
     std::string colName;
     std::string typeStr;
     if (m_colDef) {
         colName = m_colDef->name.empty()
             ? ("Col " + std::to_string(m_colDef->index))
             : m_colDef->name;
-        if (!m_colDef->refTable.empty()) {
-            typeStr = m_colDef->refTable;
-        } else {
-            switch (m_colDef->type) {
-            case ColumnType::Bool:       typeStr = "bool";     break;
-            case ColumnType::I16:        typeStr = "i16";      break;
-            case ColumnType::U16:        typeStr = "u16";      break;
-            case ColumnType::I32:        typeStr = "i32";      break;
-            case ColumnType::U8:         typeStr = "u8";       break;
-            case ColumnType::U32:        typeStr = "u32";      break;
-            case ColumnType::F32:        typeStr = "f32";      break;
-            case ColumnType::String:     typeStr = "string";   break;
-            case ColumnType::Row:        typeStr = "row";      break;
-            case ColumnType::ForeignRow: typeStr = "rid";      break;
-            case ColumnType::EnumRow:    typeStr = "enum";     break;
-            default:                     typeStr = "?";        break;
-            }
-        }
-        if (m_colDef->isArray)    typeStr = "array<" + typeStr + ">";
-        if (m_colDef->isInterval) typeStr += " interval";
+        typeStr = DatViewer::TypeLabel(*m_colDef);
     } else {
         colName = "?";
         typeStr = "?";
@@ -152,7 +130,6 @@ void CellEditorPanel::Render(float availWidth)
 
     ImGui::Text("Row %d | Col: %s (%s)", m_row, colName.c_str(), typeStr.c_str());
 
-    // Close button (FA6 xmark icon when available, ">>" text fallback otherwise).
     const bool fa6 = m_owner && m_owner->IsFA6Available();
     const std::string closeLbl = fa6 ? std::string(kIconClose) : std::string(">>");
     const float closeBtnW = ImGui::CalcTextSize(closeLbl.c_str()).x
@@ -166,7 +143,6 @@ void CellEditorPanel::Render(float availWidth)
 
     ImGui::Separator();
 
-    // ---- 2. Body — per-mode renderer ----
     switch (m_mode) {
     case Mode::Primitive:  RenderPrimitive();  break;
     case Mode::Array:      RenderArray();      break;
@@ -177,17 +153,19 @@ void CellEditorPanel::Render(float availWidth)
 
     ImGui::Separator();
 
-    // ---- 3. Apply / Cancel buttons (bottom) ----
-    // Cancel stays text-only: "Cancel" is common enough that the icon would be
-    // noise; the same glyph could also confuse with the panel's Close button.
+    // Cancel has no icon: its glyph would be the one of the panel's close button.
     const std::string lblApply = IconLabel(fa6, kIconOk, "Apply");
+    ImGui::BeginDisabled(!CanApply());
     if (ImGui::Button(lblApply.c_str())) {
         Apply();
     }
+    ImGui::EndDisabled();
     ImGui::SameLine();
+    ImGui::BeginDisabled(!m_dirty);
     if (ImGui::Button("Cancel")) {
         Cancel();
     }
+    ImGui::EndDisabled();
     if (m_dirty) {
         ImGui::SameLine();
         ImGui::TextColored(ImVec4(1.0f, 0.9f, 0.3f, 1.0f), "(modified)");
@@ -195,21 +173,22 @@ void CellEditorPanel::Render(float availWidth)
 
     ImGui::EndChild();
 
-    // ---- 4a. FileRef picker modal (T17) — must be rendered at window scope,
-    //          not inside the BeginChild above. RenderFileRef stores picker
-    //          state; we draw the modal here so OpenPopup/BeginPopupModal live
-    //          on the window's ID stack rather than the child's.
+    // Drawn here, after EndChild: the picker is a window of its own, and a popup's id depends on the
+    // window, so OpenPopup and BeginPopup must run in the same one.
     m_fileRefPicker.Render();
 
-    // ---- 4. Dirty-switch confirm modal (outside child; window-scope) ----
+    // A click beside the question is "Stay".
     if (m_switchConfirmOpen) {
         ImGui::OpenPopup("Unsaved changes");
         m_switchConfirmOpen = false;
     }
-    if (ImGui::BeginPopupModal("Unsaved changes", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+    if (ImGui::BeginPopup("Unsaved changes")) {
         ImGui::Text("Cell has unsaved edits. Switch to another cell?");
         ImGui::Separator();
-        if (ImGui::Button("Apply and switch")) {
+        ImGui::BeginDisabled(!m_valueTextValid);
+        const bool applyAndSwitch = ImGui::Button("Apply and switch");
+        ImGui::EndDisabled();
+        if (applyAndSwitch) {
             Apply();
             if (m_owner) m_owner->RebindEditorTo(m_pendingSwitchRow, m_pendingSwitchCol);
             m_pendingSwitchRow = -1;
