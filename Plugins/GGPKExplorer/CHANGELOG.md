@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.8
+
+- Built with the plugin SDK headers of POEFixer 438. Nothing changes in what the plugin does.
+
 ## 1.0.7
 
 - The 3D model view works with Path of Exile 2 1.0 again, with the models' textures.
